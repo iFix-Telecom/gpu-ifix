@@ -667,13 +667,23 @@ export function fetchTenantKeys(slug: string): Promise<TenantKeyRow[]> {
 // through the GET-only proxy; mutations live in admin-actions (server-only).
 // ──────────────────────────────────────────────────────────────────────────
 
-/** One model_aliases row. `provider_prefs` only meaningful for openrouter-chat. */
+/**
+ * One model_aliases row. `provider_prefs` and `fallback_models` only apply to
+ * the OpenRouter upstreams (openrouter-chat / openrouter-deepseek).
+ */
 export interface ModelAliasRow {
   alias: string;
   upstream_name: string;
   role: string;
   target: string;
   provider_prefs: ProviderPrefs | null;
+  /**
+   * Attempt order inside the alias: lower first. null = no manual position —
+   * the row follows the upstream tier order, after every row that has one.
+   */
+  priority: number | null;
+  /** Models OpenRouter falls back to after `target`, in order. null = none. */
+  fallback_models: string[] | null;
 }
 
 /** One upstreams row (env var NAMES only — never resolved values). */
@@ -692,7 +702,7 @@ export interface UpstreamRow {
   updated_at: string;
 }
 
-/** GET /admin/model-aliases — every alias row, ordered (alias, upstream tier, tier_priority, upstream_name). */
+/** GET /admin/model-aliases — every alias row. Sort with `sortAliasRowsByRouting` for the attempt order. */
 export function fetchModelAliases(): Promise<ModelAliasRow[]> {
   return proxyGet<ModelAliasRow[]>("model-aliases");
 }

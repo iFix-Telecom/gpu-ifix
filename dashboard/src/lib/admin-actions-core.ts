@@ -46,9 +46,14 @@ import { isAllowedEmail } from "@/lib/allowlist";
 import { auth as realAuth } from "@/lib/auth";
 import { getDb, schema } from "@/lib/db";
 import { sendMail } from "@/lib/email";
-import type { PodConfigResponse } from "@/lib/gateway";
+import {
+  FALLBACK_MODELS_UPSTREAMS,
+  validateFallbackModels,
+} from "@/lib/alias-routing";
+import type { ModelAliasRow, PodConfigResponse } from "@/lib/gateway";
 import {
   gatewayAdminDelete as realGatewayAdminDelete,
+  gatewayAdminGet as realGatewayAdminGet,
   gatewayAdminPatch as realGatewayAdminPatch,
   gatewayAdminPost as realGatewayAdminPost,
   gatewayAdminPut as realGatewayAdminPut,
@@ -948,6 +953,7 @@ async function deleteUser(
 
 /** Injectable gateway seams for the control mutations (unit tests). */
 export interface ControlMutationDeps {
+  get?: typeof realGatewayAdminGet;
   put?: typeof realGatewayAdminPut;
   del?: typeof realGatewayAdminDelete;
   post?: typeof realGatewayAdminPost;
@@ -982,6 +988,11 @@ function providerPrefsUpstreamsList(): string {
  * only). Owner-gated;
  * validated server-side; PUT /admin/model-aliases; one `model_alias.upsert`
  * audit row `{alias, upstream_name, target, has_provider_prefs}`.
+ *
+ * `fallbackModels` follows the gateway contract: omitted keeps what the row
+ * has, null or an empty list clears it, a list replaces it (OpenRouter
+ * upstreams only). The row position is never sent from here, so the gateway
+ * keeps it — positions are written by `reorderModelAliasCore`.
  */
 export async function upsertModelAliasCore(args: {
   actor?: Actor;
@@ -991,6 +1002,7 @@ export async function upsertModelAliasCore(args: {
   upstreamName: string;
   target: string;
   providerPrefs?: unknown;
+  fallbackModels?: unknown;
   deps?: ControlMutationDeps;
 }): Promise<void> {
   const authInstance = args.auth ?? (realAuth as unknown as AuthLike);
@@ -1008,6 +1020,16 @@ export async function upsertModelAliasCore(args: {
     }
     prefs = validateProviderPrefs(args.providerPrefs);
   }
+  // undefined = leave the stored list alone (the key is not sent at all).
+  let fallback: string[] | null | undefined;
+  if (args.fallbackModels !== undefined) {
+    fallback = validateFallbackModels(target, args.fallbackModels);
+    if (fallback !== null && !FALLBACK_MODELS_UPSTREAMS.has(upstreamName)) {
+      throw new Error(
+        `fallback_models só se aplica aos upstreams ${providerPrefsUpstreamsList()}.`,
+      );
+    }
+  }
 
   const put = args.deps?.put ?? realGatewayAdminPut;
   await put("model-aliases", {
@@ -1015,6 +1037,7 @@ export async function upsertModelAliasCore(args: {
     upstream_name: upstreamName,
     target,
     provider_prefs: prefs,
+    ...(fallback !== undefined ? { fallback_models: fallback } : {}),
   });
 
   await writeAuditLog({
@@ -1026,9 +1049,108 @@ export async function upsertModelAliasCore(args: {
       upstream_name: upstreamName,
       target,
       has_provider_prefs: prefs !== null,
+      ...(fallback !== undefined ? { fallback_models: fallback ?? [] } : {}),
     },
   });
   safeRevalidateModelos();
+}
+
+/**
+ * Set the attempt order of one alias: `order` lists its upstreams first to
+ * last, or is null to drop the manual order and go back to the tier order.
+ *
+ * The gateway has no bulk endpoint, so this writes one PUT per row whose
+ * position changes. Each PUT resends the row's target and provider_prefs as
+ * the gateway currently returns them (a PUT without provider_prefs would clear
+ * them); fallback_models is omitted and therefore kept. The rows are read
+ * server-side right before writing, so a stale browser tab cannot overwrite a
+ * target or prefs edited meanwhile, and an `order` that no longer matches the
+ * alias is refused before any write.
+ *
+ * One `model_alias.reorder` audit row whenever at least one row was written —
+ * including a run that stopped halfway, flagged `partial`.
+ */
+export async function reorderModelAliasCore(args: {
+  actor?: Actor;
+  auth?: AuthLike;
+  db?: unknown;
+  alias: string;
+  order: string[] | null;
+  deps?: ControlMutationDeps;
+}): Promise<void> {
+  const authInstance = args.auth ?? (realAuth as unknown as AuthLike);
+  const { actor } = await requireOwner(args.actor, authInstance);
+
+  const alias = assertAliasField("alias", args.alias, 64);
+  let order: string[] | null = null;
+  if (args.order !== null) {
+    if (!Array.isArray(args.order) || args.order.length === 0) {
+      throw new Error("Ordem inválida — informe os upstreams do alias.");
+    }
+    order = args.order.map((n) => assertAliasField("upstream_name", n, 64));
+    if (new Set(order).size !== order.length) {
+      throw new Error("Ordem inválida — um upstream aparece duas vezes.");
+    }
+  }
+
+  const get = args.deps?.get ?? realGatewayAdminGet;
+  const rows = (await get<ModelAliasRow[]>("model-aliases")).filter(
+    (r) => r.alias === alias,
+  );
+  if (rows.length === 0) {
+    throw new Error(`O alias ${alias} não tem mais linhas. Recarregue a página.`);
+  }
+  if (order) {
+    const current = new Set(rows.map((r) => r.upstream_name));
+    if (order.length !== current.size || order.some((n) => !current.has(n))) {
+      throw new Error(
+        `As linhas de ${alias} mudaram desde que a página foi carregada. Recarregue e reordene de novo.`,
+      );
+    }
+  }
+
+  const put = args.deps?.put ?? realGatewayAdminPut;
+  let written = 0;
+  let failure: Error | null = null;
+  for (const r of rows) {
+    const want = order ? order.indexOf(r.upstream_name) : null;
+    if ((r.priority ?? null) === want) continue;
+    try {
+      await put("model-aliases", {
+        alias,
+        upstream_name: r.upstream_name,
+        target: r.target,
+        provider_prefs: r.provider_prefs,
+        priority: want,
+      });
+      written += 1;
+    } catch (e) {
+      failure = e instanceof Error ? e : new Error(String(e));
+      break;
+    }
+  }
+
+  if (written > 0) {
+    await writeAuditLog({
+      db: args.db,
+      actor: { id: actor.id, email: actor.email },
+      action: "model_alias.reorder",
+      metadata: {
+        alias,
+        order: order ?? "tier",
+        rows_written: written,
+        ...(failure ? { partial: true } : {}),
+      },
+    });
+    safeRevalidateModelos();
+  }
+  if (failure) {
+    throw new Error(
+      written > 0
+        ? `A ordem de ${alias} foi gravada só em parte (${written} linha(s)): ${failure.message} A tabela mostra o que ficou valendo.`
+        : failure.message,
+    );
+  }
 }
 
 /** Delete a model_aliases row. One `model_alias.delete` audit row. */
