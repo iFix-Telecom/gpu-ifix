@@ -105,6 +105,7 @@ export function ProviderPrefsEditor({
           <Input
             disabled={disabled}
             value={onlyText}
+            className="placeholder:text-muted-foreground/75"
             placeholder="provedor-a, provedor-b"
             onChange={(e) => {
               setOnlyText(e.target.value);
@@ -116,6 +117,7 @@ export function ProviderPrefsEditor({
           <Input
             disabled={disabled}
             value={orderText}
+            className="placeholder:text-muted-foreground/75"
             placeholder="provedor-a, provedor-b"
             onChange={(e) => {
               setOrderText(e.target.value);
@@ -127,6 +129,7 @@ export function ProviderPrefsEditor({
           <Input
             disabled={disabled}
             value={ignoreText}
+            className="placeholder:text-muted-foreground/75"
             placeholder="provedor-x"
             onChange={(e) => {
               setIgnoreText(e.target.value);
@@ -135,7 +138,7 @@ export function ProviderPrefsEditor({
           />
         </Field>
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="allow_fallbacks">
             <TriSelect
               disabled={disabled}
@@ -158,7 +161,7 @@ export function ProviderPrefsEditor({
                 set("data_collection", v === "unset" ? undefined : (v as "allow" | "deny"))
               }
             >
-              <SelectTrigger>
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -176,7 +179,7 @@ export function ProviderPrefsEditor({
                 set("sort", v === "unset" ? undefined : (v as (typeof PROVIDER_SORT_BY)[number]))
               }
             >
-              <SelectTrigger>
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -191,21 +194,28 @@ export function ProviderPrefsEditor({
           </Field>
         </div>
 
-        <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-          <div className="flex flex-col">
+        {/* The whole row is the switch's label: it names the control for
+            assistive tech and makes the text clickable. */}
+        <label className="flex cursor-pointer items-center justify-between gap-4 rounded-md border border-border px-3 py-2 has-disabled:cursor-not-allowed">
+          <span className="flex flex-col">
             <span className="text-[13px] font-medium">zdr</span>
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-[12px] text-muted-foreground">
               só provedores Zero Data Retention
             </span>
-          </div>
+          </span>
           <Switch
             disabled={disabled}
             checked={value.zdr === true}
             onCheckedChange={(c) => set("zdr", c ? true : undefined)}
           />
-        </div>
+        </label>
 
-        <Field label="quantizations">
+        {/* A group, not a <label>: a label around several buttons forwards a
+            click on its text (or on the gaps) to the first one. */}
+        <fieldset className="min-w-0">
+          <legend className="mb-1 text-[12px] font-semibold text-muted-foreground">
+            quantizations
+          </legend>
           <div className="flex flex-wrap gap-1.5">
             {PROVIDER_QUANTIZATIONS.map((q) => {
               const on = value.quantizations?.includes(q) ?? false;
@@ -214,6 +224,7 @@ export function ProviderPrefsEditor({
                   key={q}
                   type="button"
                   disabled={disabled}
+                  aria-pressed={on}
                   onClick={() => {
                     const cur = new Set(value.quantizations ?? []);
                     if (on) cur.delete(q);
@@ -221,18 +232,18 @@ export function ProviderPrefsEditor({
                     const arr = PROVIDER_QUANTIZATIONS.filter((x) => cur.has(x));
                     set("quantizations", arr.length ? [...arr] : undefined);
                   }}
-                  className="rounded-full"
+                  className="rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  <Badge variant={on ? "default" : "outline"} className="cursor-pointer font-mono">
+                  <Badge variant={on ? "default" : "outline"} className="h-6 cursor-pointer px-2.5 font-mono">
                     {q}
                   </Badge>
                 </button>
               );
             })}
           </div>
-        </Field>
+        </fieldset>
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="max_price.prompt ($/M)">
             <Input
               disabled={disabled}
@@ -295,7 +306,7 @@ export function ProviderPrefsEditor({
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between">
-          <span className="text-[12px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <span className="text-[12px] font-semibold text-muted-foreground">
             JSON enviado ao OpenRouter
           </span>
           {validation.ok ? (
@@ -346,7 +357,7 @@ function Field({
     <label className="flex flex-col gap-1">
       <span className="text-[12px] font-semibold text-muted-foreground">{label}</span>
       {children}
-      {hint && <span className="text-[11px] text-muted-foreground">{hint}</span>}
+      {hint && <span className="text-[12px] text-muted-foreground">{hint}</span>}
     </label>
   );
 }
@@ -362,7 +373,7 @@ function TriSelect({
 }) {
   return (
     <Select disabled={disabled} value={value} onValueChange={(v) => onChange(v as Tri)}>
-      <SelectTrigger>
+      <SelectTrigger className="w-full">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
