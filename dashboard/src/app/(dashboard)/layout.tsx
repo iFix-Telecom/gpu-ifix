@@ -25,7 +25,10 @@ export default function DashboardLayout({
       <TooltipProvider delayDuration={0}>
         <SidebarProvider>
           <AppSidebar />
-          <SidebarInset>
+          {/* min-w-0: without it this flex item grows to the widest table on
+              the page and the whole page scrolls sideways, instead of the
+              table scrolling inside its card. */}
+          <SidebarInset className="min-w-0">
             {/* Sticky critical/warning banner — above the page content. */}
             <CriticalBanner />
             {/* Page content region: 2xl/48px top padding, lg/24px sides. */}

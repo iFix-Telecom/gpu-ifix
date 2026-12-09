@@ -38,6 +38,7 @@ import {
   inviteOperatorCore,
   primaryControlCore,
   removeOperatorCore,
+  reorderModelAliasCore,
   requireOwner,
   resetOperator2FACore,
   resetOperatorPasswordCore,
@@ -191,9 +192,20 @@ export async function upsertModelAlias(args: {
   upstreamName: string;
   target: string;
   providerPrefs?: unknown;
+  /** Omit to keep the stored list; null or [] clears it. */
+  fallbackModels?: unknown;
 }): Promise<void> {
   const { actor } = await requireOwner();
   await upsertModelAliasCore({ actor, ...args });
+}
+
+/** `order`: the alias's upstreams first to last, or null for the tier order. */
+export async function reorderModelAlias(args: {
+  alias: string;
+  order: string[] | null;
+}): Promise<void> {
+  const { actor } = await requireOwner();
+  await reorderModelAliasCore({ actor, ...args });
 }
 
 export async function deleteModelAlias(args: {

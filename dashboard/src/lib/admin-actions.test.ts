@@ -44,12 +44,14 @@ vi.mock("@/lib/email", () => ({
 // gatewayAdminPatch — both are mocked so no proxy/network/admin-key is touched.
 const {
   fetchPodConfigMock,
+  gatewayAdminGetMock,
   gatewayAdminPatchMock,
   gatewayAdminPostMock,
   gatewayAdminPutMock,
   gatewayAdminDeleteMock,
 } = vi.hoisted(() => ({
   fetchPodConfigMock: vi.fn(),
+  gatewayAdminGetMock: vi.fn(),
   gatewayAdminPatchMock: vi.fn(),
   gatewayAdminPostMock: vi.fn(),
   gatewayAdminPutMock: vi.fn(),
@@ -65,6 +67,7 @@ vi.mock("@/lib/gateway-server", () => ({
 // admin-key is touched: PATCH for pod-config (Plan 17-05), POST for tenant/key
 // mutations (Plan 18-03).
 vi.mock("@/lib/gateway-admin", () => ({
+  gatewayAdminGet: gatewayAdminGetMock,
   gatewayAdminPatch: gatewayAdminPatchMock,
   gatewayAdminPost: gatewayAdminPostMock,
   gatewayAdminPut: gatewayAdminPutMock,
@@ -840,6 +843,7 @@ describe("admin-actions — TEN-UI-08/09 tenant management (Plan 18-03)", () => 
 
 describe("admin-actions — quick 260830-o2j controle total (aliases / prefs / upstreams / pod)", () => {
   beforeEach(() => {
+    gatewayAdminGetMock.mockReset();
     gatewayAdminPostMock.mockReset();
     gatewayAdminPutMock.mockReset();
     gatewayAdminDeleteMock.mockReset();
@@ -982,6 +986,197 @@ describe("admin-actions — quick 260830-o2j controle total (aliases / prefs / u
     );
     const fx = JSON.parse(raw) as { provider_prefs_upstreams: string[] };
     expect([...set].sort()).toEqual([...fx.provider_prefs_upstreams].sort());
+  });
+
+  it("upsertModelAlias (261209-pvh): fallbackModels omitido NÃO vai no PUT (gateway mantém); lista vai canônica; [] e null limpam", async () => {
+    const mod = await importAdminActions();
+    const fn = mod?.upsertModelAliasCore as Core;
+    const db = freshDb();
+    gatewayAdminPutMock.mockResolvedValue({});
+    const base = { actor: owner, db, alias: "research", upstreamName: "openrouter-chat", target: "deepseek/a" };
+
+    await fn(base);
+    expect(gatewayAdminPutMock.mock.calls[0][1]).not.toHaveProperty("fallback_models");
+    expect(gatewayAdminPutMock.mock.calls[0][1]).not.toHaveProperty("priority");
+
+    await fn({ ...base, fallbackModels: ["deepseek/b", "anthropic/c"] });
+    expect(gatewayAdminPutMock.mock.calls[1][1]).toMatchObject({
+      fallback_models: ["deepseek/b", "anthropic/c"],
+    });
+    expect(gatewayAdminPutMock.mock.calls[1][1]).not.toHaveProperty("priority");
+
+    await fn({ ...base, fallbackModels: [] });
+    await fn({ ...base, fallbackModels: null });
+    expect(gatewayAdminPutMock.mock.calls[2][1]).toMatchObject({ fallback_models: null });
+    expect(gatewayAdminPutMock.mock.calls[3][1]).toMatchObject({ fallback_models: null });
+
+    expect(db.adminAuditLog.map((r: { metadata: Record<string, unknown> }) => r.metadata.fallback_models)).toEqual([
+      undefined,
+      ["deepseek/b", "anthropic/c"],
+      [],
+      [],
+    ]);
+  });
+
+  it("upsertModelAlias (261209-pvh): fallback inválido ou em upstream não-OpenRouter → erro ANTES do gateway", async () => {
+    const mod = await importAdminActions();
+    const fn = mod?.upsertModelAliasCore as Core;
+    const db = freshDb();
+    const or = { actor: owner, db, alias: "a", upstreamName: "openrouter-chat", target: "m/target" };
+    const bad: unknown[] = [
+      { ...or, fallbackModels: ["m/target"] }, // repete o target
+      { ...or, fallbackModels: ["m/x", "m/x"] }, // duplicata
+      { ...or, fallbackModels: ["m/com espaco"] },
+      { ...or, fallbackModels: [""] },
+      { ...or, fallbackModels: ["m/1", "m/2", "m/3", "m/4", "m/5", "m/6"] }, // > 5
+      { ...or, fallbackModels: "m/x" }, // não é lista
+      { ...or, fallbackModels: ["m/x", 7] },
+      { ...or, upstreamName: "anthropic-haiku", fallbackModels: ["m/x"] },
+    ];
+    for (const args of bad) {
+      await expect(fn(args)).rejects.toThrow();
+    }
+    expect(gatewayAdminPutMock).not.toHaveBeenCalled();
+    expect(db.adminAuditLog.length).toBe(0);
+
+    // Limpar a lista de uma linha não-OpenRouter é permitido (não há o que recusar).
+    gatewayAdminPutMock.mockResolvedValue({});
+    await fn({ ...or, upstreamName: "anthropic-haiku", fallbackModels: [] });
+    expect(gatewayAdminPutMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe("reorderModelAlias (261209-pvh)", () => {
+    const prefs = { sort: "price" };
+    const live = () => [
+      { alias: "research", upstream_name: "openrouter-chat", role: "llm", target: "m/a", provider_prefs: prefs, priority: null, fallback_models: ["m/z"] },
+      { alias: "research", upstream_name: "openrouter-deepseek", role: "llm", target: "m/b", provider_prefs: null, priority: null, fallback_models: null },
+      { alias: "research", upstream_name: "anthropic-haiku", role: "llm", target: "m/c", provider_prefs: null, priority: null, fallback_models: null },
+      { alias: "outro", upstream_name: "openrouter-chat", role: "llm", target: "m/o", provider_prefs: null, priority: 4, fallback_models: null },
+    ];
+
+    it("operator rejeitado — sem leitura, sem escrita, sem audit", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      await expect(
+        fn({ actor: { role: "operator" }, db, alias: "research", order: ["anthropic-haiku"] }),
+      ).rejects.toThrow();
+      expect(gatewayAdminGetMock).not.toHaveBeenCalled();
+      expect(gatewayAdminPutMock).not.toHaveBeenCalled();
+      expect(db.adminAuditLog.length).toBe(0);
+    });
+
+    it("grava a posição de cada linha do alias reenviando target e prefs ATUAIS do gateway; nunca manda fallback_models; 1 audit", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      gatewayAdminGetMock.mockResolvedValue(live());
+      gatewayAdminPutMock.mockResolvedValue({});
+      await fn({
+        actor: owner,
+        db,
+        alias: "research",
+        order: ["anthropic-haiku", "openrouter-chat", "openrouter-deepseek"],
+      });
+      expect(gatewayAdminGetMock).toHaveBeenCalledWith("model-aliases");
+      expect(gatewayAdminPutMock.mock.calls.map((c) => c[1])).toEqual([
+        { alias: "research", upstream_name: "openrouter-chat", target: "m/a", provider_prefs: prefs, priority: 1 },
+        { alias: "research", upstream_name: "openrouter-deepseek", target: "m/b", provider_prefs: null, priority: 2 },
+        { alias: "research", upstream_name: "anthropic-haiku", target: "m/c", provider_prefs: null, priority: 0 },
+      ]);
+      expect(db.adminAuditLog.length).toBe(1);
+      expect(db.adminAuditLog[0].action).toBe("model_alias.reorder");
+      expect(db.adminAuditLog[0].metadata).toEqual({
+        alias: "research",
+        order: ["anthropic-haiku", "openrouter-chat", "openrouter-deepseek"],
+        rows_written: 3,
+      });
+    });
+
+    it("só escreve as linhas cuja posição muda; nada a mudar = 0 PUT e 0 audit", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      const rows = live();
+      rows[0].priority = 0 as never;
+      rows[1].priority = 1 as never;
+      rows[2].priority = 2 as never;
+      gatewayAdminGetMock.mockResolvedValue(rows);
+      gatewayAdminPutMock.mockResolvedValue({});
+
+      await fn({ actor: owner, db, alias: "research", order: ["openrouter-chat", "anthropic-haiku", "openrouter-deepseek"] });
+      expect(gatewayAdminPutMock.mock.calls.map((c) => [c[1].upstream_name, c[1].priority])).toEqual([
+        ["openrouter-deepseek", 2],
+        ["anthropic-haiku", 1],
+      ]);
+
+      gatewayAdminPutMock.mockClear();
+      await fn({ actor: owner, db, alias: "research", order: ["openrouter-chat", "openrouter-deepseek", "anthropic-haiku"] });
+      expect(gatewayAdminPutMock).not.toHaveBeenCalled();
+      expect(db.adminAuditLog.length).toBe(1);
+    });
+
+    it("order null volta à ordem por tier: priority null em toda linha que tinha posição", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      const rows = live();
+      rows[0].priority = 1 as never;
+      rows[2].priority = 0 as never;
+      gatewayAdminGetMock.mockResolvedValue(rows);
+      gatewayAdminPutMock.mockResolvedValue({});
+      await fn({ actor: owner, db, alias: "research", order: null });
+      expect(gatewayAdminPutMock.mock.calls.map((c) => [c[1].upstream_name, c[1].priority])).toEqual([
+        ["openrouter-chat", null],
+        ["anthropic-haiku", null],
+      ]);
+      expect(db.adminAuditLog[0].metadata).toEqual({ alias: "research", order: "tier", rows_written: 2 });
+    });
+
+    it("ordem que não bate com as linhas atuais do alias (aba desatualizada) → erro sem escrever", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      gatewayAdminGetMock.mockResolvedValue(live());
+      const bad: unknown[] = [
+        ["openrouter-chat", "openrouter-deepseek"], // falta uma
+        ["openrouter-chat", "openrouter-deepseek", "anthropic-haiku", "local-llm"], // sobra uma
+        ["openrouter-chat", "openrouter-chat", "anthropic-haiku"], // repetida
+        [],
+      ];
+      for (const order of bad) {
+        await expect(fn({ actor: owner, db, alias: "research", order })).rejects.toThrow();
+      }
+      await expect(fn({ actor: owner, db, alias: "nao-existe", order: null })).rejects.toThrow(/não tem mais linhas/);
+      expect(gatewayAdminPutMock).not.toHaveBeenCalled();
+      expect(db.adminAuditLog.length).toBe(0);
+    });
+
+    it("falha no meio: para, registra audit parcial e o erro diz quantas linhas ficaram gravadas", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      gatewayAdminGetMock.mockResolvedValue(live());
+      gatewayAdminPutMock.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("gateway fora do ar."));
+      await expect(
+        fn({ actor: owner, db, alias: "research", order: ["anthropic-haiku", "openrouter-chat", "openrouter-deepseek"] }),
+      ).rejects.toThrow(/só em parte \(1 linha\(s\)\): gateway fora do ar\./);
+      expect(gatewayAdminPutMock).toHaveBeenCalledTimes(2);
+      expect(db.adminAuditLog.length).toBe(1);
+      expect(db.adminAuditLog[0].metadata).toMatchObject({ rows_written: 1, partial: true });
+    });
+
+    it("falha já na primeira escrita: erro original, sem audit", async () => {
+      const mod = await importAdminActions();
+      const fn = mod?.reorderModelAliasCore as Core;
+      const db = freshDb();
+      gatewayAdminGetMock.mockResolvedValue(live());
+      gatewayAdminPutMock.mockRejectedValue(new Error("gateway fora do ar."));
+      await expect(
+        fn({ actor: owner, db, alias: "research", order: ["anthropic-haiku", "openrouter-chat", "openrouter-deepseek"] }),
+      ).rejects.toThrow(/^gateway fora do ar\.$/);
+      expect(db.adminAuditLog.length).toBe(0);
+    });
   });
 
   it("deleteModelAlias: owner success — DELETE model-aliases/{alias}/{upstream} + one audit row", async () => {

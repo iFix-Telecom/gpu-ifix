@@ -223,24 +223,49 @@ export function validateProviderPrefs(input: unknown): ProviderPrefs | null {
   return out;
 }
 
-/** Short human summary for tables ("only: novita,deepinfra · zdr · ≤$0.14/$0.50"). */
+const usd = (n: number) =>
+  `$${n.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+
+/** "≥ 90 tok/s (p90)" — one entry per percentile; a bare number has no percentile. */
+function thresholdSummary(t: ProviderThreshold, bound: string, unit: string): string {
+  if (typeof t === "number") return `${bound} ${t.toLocaleString("pt-BR")} ${unit}`;
+  return PROVIDER_PERCENTILES.filter((k) => t[k] !== undefined)
+    .map((k) => `${bound} ${(t[k] as number).toLocaleString("pt-BR")} ${unit} (${k})`)
+    .join(", ");
+}
+
+/**
+ * Short human summary for tables, e.g.
+ * "sort: price · entrada ≤ $0,10/M · saída ≤ $0,90/M · vazão ≥ 90 tok/s (p90)".
+ * Every field that changes routing shows its value: price ceiling and
+ * throughput floor are what the routing is tuned by.
+ */
 export function summarizeProviderPrefs(p: ProviderPrefs | null | undefined): string {
   if (!p) return "—";
   const parts: string[] = [];
-  if (p.only) parts.push(`only: ${p.only.join(",")}`);
-  if (p.order) parts.push(`order: ${p.order.join(",")}`);
-  if (p.ignore) parts.push(`ignore: ${p.ignore.join(",")}`);
-  if (p.allow_fallbacks === false) parts.push("sem fallback");
+  if (p.only) parts.push(`only: ${p.only.join(", ")}`);
+  if (p.order) parts.push(`order: ${p.order.join(", ")}`);
+  if (p.ignore) parts.push(`ignore: ${p.ignore.join(", ")}`);
+  if (p.allow_fallbacks === false) parts.push("sem fallback de provedor");
+  if (p.allow_fallbacks === true) parts.push("fallback de provedor");
   if (p.require_parameters) parts.push("require_params");
   if (p.data_collection === "deny") parts.push("no-collect");
   if (p.zdr) parts.push("zdr");
-  if (p.quantizations) parts.push(`quant: ${p.quantizations.join(",")}`);
+  if (p.quantizations) parts.push(`quant: ${p.quantizations.join(", ")}`);
   if (p.sort) parts.push(`sort: ${typeof p.sort === "string" ? p.sort : p.sort.by}`);
   if (p.max_price) {
     const mp = p.max_price;
-    parts.push(`≤$${mp.prompt ?? "∞"}/${mp.completion ?? "∞"}`);
+    if (mp.prompt !== undefined) parts.push(`entrada ≤ ${usd(mp.prompt)}/M`);
+    if (mp.completion !== undefined) parts.push(`saída ≤ ${usd(mp.completion)}/M`);
+    if (mp.request !== undefined) parts.push(`request ≤ ${usd(mp.request)}`);
+    if (mp.image !== undefined) parts.push(`imagem ≤ ${usd(mp.image)}`);
   }
-  if (p.preferred_min_throughput !== undefined) parts.push("min tok/s");
-  if (p.preferred_max_latency !== undefined) parts.push("max lat");
-  return parts.length ? parts.join(" · ") : "—";
+  if (p.preferred_min_throughput !== undefined) {
+    parts.push(`vazão ${thresholdSummary(p.preferred_min_throughput, "≥", "tok/s")}`);
+  }
+  if (p.preferred_max_latency !== undefined) {
+    parts.push(`latência ${thresholdSummary(p.preferred_max_latency, "≤", "s")}`);
+  }
+  // Prefs that only restate a default (e.g. data_collection: "allow").
+  return parts.length ? parts.join(" · ") : "só valores padrão";
 }
