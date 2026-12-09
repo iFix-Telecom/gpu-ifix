@@ -3,6 +3,32 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
+ * State variants for the ui/ components.
+ *
+ * The components in src/components/ui write their state styles as
+ * `data-open:` / `data-checked:` / `data-active:` / `data-horizontal:` … Left
+ * undefined, Tailwind compiles `data-checked:bg-primary` to
+ * `[data-checked]`, an attribute Radix never sets: Radix reports state as
+ * `data-state="checked"` and orientation as `data-orientation="…"`. Every such
+ * style was dead — a Switch looked the same on and off, the active Tab had no
+ * highlight, a Separator had no size — while `data-active:` matched too much
+ * (`data-active="false"` still carries the attribute, so every sidebar item
+ * rendered as the current page).
+ *
+ * Each variant below names the attribute that is actually emitted. Specificity
+ * equals Tailwind's own `data-[state=open]:` form, so ordering against hover
+ * and base utilities is unchanged. `data-disabled:` and `data-placeholder:`
+ * need no entry: Radix emits those as bare attributes.
+ */
+@custom-variant data-open (&[data-state="open"]);
+@custom-variant data-closed (&[data-state="closed"]);
+@custom-variant data-checked (&[data-state="checked"]);
+@custom-variant data-unchecked (&[data-state="unchecked"]);
+@custom-variant data-active (&:is([data-state="active"], [data-active="true"]));
+@custom-variant data-horizontal (&[data-orientation="horizontal"]);
+@custom-variant data-vertical (&[data-orientation="vertical"]);
+
+/*
  * Design tokens.
  *
  * The `.dark` block carries the APPROVED redesign identity (mockup validated
