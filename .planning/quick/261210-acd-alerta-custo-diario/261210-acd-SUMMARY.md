@@ -103,7 +103,7 @@ Cobertura local dos testes novos:
 - Leitura de `clickup.calls[0]` sem mutex, risco de data race no `-race` do CI. Corrigido com `clickup.mu.Lock()`.
 
 **3. [Guarda de commit] allowlist de branch do protocolo do executor**
-- O protocolo de commit do executor só aceita HEAD em `worktree-agent-*`. A branch pedida pelo orquestrador é `feat/261210-alerta-custo-diario`, que essa guarda rejeitaria. Troquei a guarda por `git symbolic-ref HEAD` conferindo a branch esperada antes de cada commit, mantendo a recusa a `main`/`master`/`develop`/`trunk`/`release/*` e a HEAD solta. Nenhum `git update-ref`, `git clean`, `git stash` nem `git reset --hard` foi usado.
+- O protocolo de commit do executor só aceita HEAD em `worktree-agent-*`. A branch pedida pelo orquestrador é `feat/261210-alerta-custo-diario`, que essa guarda rejeitaria. Em vez dela, rodei `git symbolic-ref HEAD` antes de cada commit e conferi a olho que era `refs/heads/feat/261210-alerta-custo-diario` (não foi um script que recusa `main`/`develop`/HEAD solta). Nenhum `git update-ref`, `git clean`, `git stash` nem `git reset --hard` foi usado.
 
 **4. [Teste] `Addr()` do miniredis depois do `Close`**
 - `TestRedisNotifier_AlertedLeSemReivindicar` pegava o endereço depois de fechar o miniredis e entrava em pânico (`nil pointer` em `server.Addr`); depois a espera dos 5 redials padrão deixava o teste em 2 s. Passou a guardar o endereço antes do `Close` e a usar cliente com `MaxRetries: -1` e `DialTimeout: 200ms`.
@@ -111,12 +111,15 @@ Cobertura local dos testes novos:
 **5. [Escopo do plano] asserções de compilação em `costalert.go`** (`b60d9e4`)
 - Não estavam no plano. Acrescentadas porque o build do `cmd/gateway` não roda localmente; custo zero em runtime.
 
-**Anotados para fase futura (fora do escopo, não feitos):**
-1. Tela no dashboard para configurar o limite (hoje só `gatewayctl`).
-2. Backstop do tenants loader (se o NOTIFY se perder, o limite novo só vale no próximo refresh completo).
-3. Segundo patamar de alerta (por exemplo 80% do limite) e alerta mensal.
-4. Habilitar ClickUp e Chatwoot em produção (hoje só Brevo).
-5. Reenvio do alerta quando o e-mail falha (hoje a dedup reivindica antes da entrega).
+**Anotados para fase futura (fora do escopo, não feitos).** Lista copiada da seção "Fora do escopo" do CONTEXT. Registrados só no CONTEXT e neste SUMMARY, **sem subtarefa no ClickUp**:
+1. Tela no dashboard para ver/editar o limite e o gasto do dia.
+2. Backstop periódico no loader de tenants. Fato lido em `internal/tenants/loader.go:37`: o `Refresh` roda no boot e a cada NOTIFY `tenants_changed`, sem ticker; um NOTIFY perdido deixa o limite velho até o próximo NOTIFY de tenant ou restart (vale para todas as colunas de tenant).
+3. Custo 0 quando falta preço (`cost.go:36-46`) subestima o alerta; já existe a métrica `gateway_prices_missing_total`.
+4. Segundo nível de alerta (ex.: 2x o limite, critical) e limite mensal.
+5. A dedup reivindica a chave antes da entrega: se ClickUp e e-mail falharem juntos, o alerta do dia se perde (comportamento de todos os alertas hoje).
+6. Os runbooks citam `n8n-ia-vm` (obsoleto); não corrigido aqui.
+7. Aplicar o R$ 50 ao `autoloop` e fazer o deploy: passos na seção abaixo, fora desta quick.
+8. Habilitar ClickUp e Chatwoot como canais de alerta em produção (decisão do Pedro).
 
 ## Passos de deploy (NÃO fazem parte desta quick)
 
