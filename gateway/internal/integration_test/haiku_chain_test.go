@@ -337,7 +337,9 @@ func buildChain(t *testing.T, ctx context.Context, pool *pgxpool.Pool, resolver 
 	}
 	if spec.or3 != nil {
 		env.or3 = newChainFake(t, spec.or3)
-		proxies["openrouter-deepseek"] = newExternalChatProxy(t, env.or3.srv.URL+"/api", "openrouter-deepseek", true, resolver, tc)
+		// Quick 261210-fnl: como no main, o ③ NÃO é final por nome — quem é o
+		// último salto é decidido por requisição pelo dispatcher.
+		proxies["openrouter-deepseek"] = newExternalChatProxy(t, env.or3.srv.URL+"/api", "openrouter-deepseek", false, resolver, tc)
 	}
 	env.disp = proxy.NewDispatcher(proxy.DispatcherConfig{
 		Role:    "llm",
