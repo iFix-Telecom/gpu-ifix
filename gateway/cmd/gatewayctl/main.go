@@ -29,7 +29,7 @@ Commands:
   key               Create and revoke API keys.
   upstreams         List, update (incl. --url/--clear-url hot-reload), enable, or disable rows in ai_gateway.upstreams.
   prices            Set / list / set-fx for ai_gateway.prices and fx_rates (hot-reload via NOTIFY).
-  billing           Reconcile usage_counters cache against authoritative billing_events.
+  billing           Reconcile usage_counters cache against authoritative billing_events (today by default; past days via --date / --from --to, --apply needs an explicit date).
   usage             Report per-tenant billing breakdown (day granularity, json|table).
   admin-key         Create / revoke / list X-Admin-Key bcrypt credentials.
   shed-state        Phase 5: print shed FSM state for all upstreams (read-only).
