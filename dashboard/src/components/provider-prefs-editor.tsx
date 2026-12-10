@@ -310,7 +310,7 @@ export function ProviderPrefsEditor({
             JSON enviado ao OpenRouter
           </span>
           {validation.ok ? (
-            <Badge variant="default">válido</Badge>
+            <Badge variant="ok">válido</Badge>
           ) : (
             <Badge variant="destructive">inválido</Badge>
           )}

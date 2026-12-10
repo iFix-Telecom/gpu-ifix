@@ -199,6 +199,47 @@ describe("ModelosControls — table content", () => {
   });
 });
 
+describe("ModelosControls — acessibilidade", () => {
+  it("the card titles are level-2 headings and each table has a name", () => {
+    renderPage();
+    expect(screen.getByRole("heading", { level: 2, name: "Aliases de modelo" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Upstreams" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("table", { name: "Aliases de modelo e upstreams, na ordem de tentativa" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Upstreams do gateway" })).toBeInTheDocument();
+  });
+
+  it("the scrolling area of each table is a named region reachable with Tab", () => {
+    renderPage();
+    const aliases = screen.getByRole("region", { name: /tabela de aliases/i });
+    expect(aliases.tabIndex).toBe(0);
+    expect(within(aliases).getByRole("table")).toHaveAccessibleName(/^Aliases de modelo/);
+    const upstreams = screen.getByRole("region", { name: /tabela de upstreams/i });
+    expect(upstreams.tabIndex).toBe(0);
+    expect(within(upstreams).getByRole("table")).toHaveAccessibleName("Upstreams do gateway");
+  });
+
+  it("the X of the row dialog is called Fechar, not Close", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Editar research → openrouter-chat" }));
+    expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" })).toBeInTheDocument();
+    expect(screen.queryByText(/Close/)).toBeNull();
+  });
+
+  it("a healthy probe is painted with the status color, not with the accent", () => {
+    render(
+      <ModelosControls
+        isOwner
+        initialAliases={ALIASES}
+        initialUpstreams={[upstream("local-llm", 0, 0, { last_probe_status: "ok", last_probe_ms: 12 })]}
+      />,
+    );
+    const badge = within(screen.getByTestId("upstream-row")).getByText(/^ok/);
+    expect(badge).toHaveAttribute("data-variant", "ok");
+  });
+});
+
 describe("ModelosControls — row dialog", () => {
   it("adds a fallback model and saves the list with the row", async () => {
     renderPage();

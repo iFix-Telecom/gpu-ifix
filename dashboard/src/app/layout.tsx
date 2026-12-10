@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono, Space_Grotesk } from "next/font/google";
 import "./globals.css";
 
@@ -39,6 +39,15 @@ export const metadata: Metadata = {
   title: "Gateway ifix-ai — Observabilidade",
   description:
     "Painel operacional do ifix-ai-gateway — latência, erro, custo e estado de failover por tenant.",
+};
+
+/*
+ * Dark-only app: the browser chrome (mobile address bar, native controls)
+ * follows the page. #0b0f16 is `--background` of the `.dark` set in globals.css.
+ */
+export const viewport: Viewport = {
+  themeColor: "#0b0f16",
+  colorScheme: "dark",
 };
 
 export default function RootLayout({
