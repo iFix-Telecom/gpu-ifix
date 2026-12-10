@@ -105,7 +105,8 @@ func TestSumEconomyTokensRange(t *testing.T) {
 	defer cancel()
 	pool, _ := freshSchema(t, ctx)
 	seed := seedPhase4(t, ctx, pool)
-	ts := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
+	// Data relativa a agora: freshSchema só cria partições mensais de billing_events do mês anterior em diante.
+	ts := time.Now().UTC().Truncate(time.Hour)
 	rows := []struct {
 		upstream          string
 		in, out           int
