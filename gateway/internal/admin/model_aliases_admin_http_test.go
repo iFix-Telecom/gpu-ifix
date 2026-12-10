@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	gen "github.com/ifixtelecom/gpu-ifix/gateway/internal/db/gen"
 )
@@ -20,6 +22,86 @@ type fakeAliasQueries struct {
 	upstreams   map[string]string // name → role
 	upsertCalls []gen.UpsertModelAliasParams
 	deleteCalls int
+	// quick 261210-cw5 — reordenação em lote. A ordem de rows faz o papel de
+	// "ordem de tentativa atual" do alias.
+	reorderCalls []gen.ReorderModelAliasParams
+	clearCalls   []string
+	reorderErr   error
+	clearErr     error
+}
+
+// ReorderModelAlias reproduz o contrato do SQL sobre f.rows: sem linha do
+// alias → fatia vazia; a lista "bate" quando tem o mesmo tamanho das linhas
+// atuais E toda linha atual está nela. Bate → grava a posição em f.rows e
+// devolve as linhas pela posição nova (Priority = valor anterior, NewPriority
+// = posição, Applied=true). Não bate → devolve as linhas na ordem atual, sem
+// alterar f.rows (NewPriority inválida, Applied=false).
+func (f *fakeAliasQueries) ReorderModelAlias(_ context.Context, arg gen.ReorderModelAliasParams) ([]gen.ReorderModelAliasRow, error) {
+	f.reorderCalls = append(f.reorderCalls, arg)
+	if f.reorderErr != nil {
+		return nil, f.reorderErr
+	}
+	var idx []int
+	for i, r := range f.rows {
+		if r.Alias == arg.Alias {
+			idx = append(idx, i)
+		}
+	}
+	out := make([]gen.ReorderModelAliasRow, 0, len(idx))
+	if len(idx) == 0 {
+		return out, nil
+	}
+	pos := make(map[string]int32, len(arg.UpstreamNames))
+	for i, name := range arg.UpstreamNames {
+		if _, dup := pos[name]; !dup {
+			pos[name] = int32(i)
+		}
+	}
+	ok := len(idx) == len(arg.UpstreamNames)
+	for _, i := range idx {
+		if _, found := pos[f.rows[i].UpstreamName]; !found {
+			ok = false
+		}
+	}
+	for _, i := range idx {
+		r := f.rows[i]
+		row := gen.ReorderModelAliasRow{
+			Alias: r.Alias, Upstream: r.Upstream, Target: r.Target, UpstreamName: r.UpstreamName,
+			ProviderPrefs: r.ProviderPrefs, Priority: r.Priority, FallbackModels: r.FallbackModels,
+			Applied: ok,
+		}
+		if ok {
+			row.NewPriority = pgtype.Int4{Int32: pos[r.UpstreamName], Valid: true}
+			f.rows[i].Priority = row.NewPriority
+		}
+		out = append(out, row)
+	}
+	if ok {
+		sort.SliceStable(out, func(a, b int) bool { return out[a].NewPriority.Int32 < out[b].NewPriority.Int32 })
+	}
+	return out, nil
+}
+
+// ClearModelAliasOrder zera Priority das linhas do alias em f.rows e as
+// devolve; sem linha do alias → fatia vazia.
+func (f *fakeAliasQueries) ClearModelAliasOrder(_ context.Context, alias string) ([]gen.ClearModelAliasOrderRow, error) {
+	f.clearCalls = append(f.clearCalls, alias)
+	if f.clearErr != nil {
+		return nil, f.clearErr
+	}
+	out := []gen.ClearModelAliasOrderRow{}
+	for i := range f.rows {
+		if f.rows[i].Alias != alias {
+			continue
+		}
+		f.rows[i].Priority = pgtype.Int4{}
+		r := f.rows[i]
+		out = append(out, gen.ClearModelAliasOrderRow{
+			Alias: r.Alias, Upstream: r.Upstream, Target: r.Target, UpstreamName: r.UpstreamName,
+			ProviderPrefs: r.ProviderPrefs, Priority: r.Priority, FallbackModels: r.FallbackModels,
+		})
+	}
+	return out, nil
 }
 
 func (f *fakeAliasQueries) ListModelAliases(context.Context) ([]gen.ListModelAliasesRow, error) {

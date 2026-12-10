@@ -9,6 +9,17 @@
 //	                         priority/fallback_models absent = keep current)
 //	                                                  → 200 row (upsert)
 //	DELETE /admin/model-aliases/{alias}/{upstream}    → 204
+//	PUT    /admin/model-aliases/{alias}/order {order: [upstream_name…] | null}
+//	                                                  → 200 {alias, rows}
+//	                         400 invalid_order · 404 model_alias_not_found ·
+//	                         409 order_mismatch (com current_upstream_names)
+//
+// A rota de ordem (quick 261210-cw5) grava a ordem de UM alias em uma única
+// instrução SQL — tudo ou nada: a checagem "a lista é exatamente o conjunto
+// das linhas do alias" e o UPDATE de priority acontecem na mesma instrução.
+// Existe para substituir os N PUT por linha, que deixavam a ordem pela metade
+// quando uma gravação falhava no meio. order = lista completa → priority =
+// posição (0, 1, 2…); order = null → priority NULL em todas as linhas.
 //
 // Writes refresh the in-process resolver immediately (the 60s poll would
 // otherwise leave the dashboard showing a change the gateway has not yet
@@ -44,6 +55,7 @@ import (
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/httpx"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/models"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/obs"
+	"github.com/ifixtelecom/gpu-ifix/pkg/openai"
 )
 
 const modelAliasesRoute = "/admin/model-aliases"
@@ -83,6 +95,9 @@ type modelAliasQueries interface {
 	UpsertModelAlias(ctx context.Context, arg gen.UpsertModelAliasParams) error
 	DeleteModelAlias(ctx context.Context, arg gen.DeleteModelAliasParams) error
 	GetUpstreamByName(ctx context.Context, name string) (gen.GetUpstreamByNameRow, error)
+	// quick 261210-cw5 — ordem do alias em lote; cada uma é UMA instrução SQL.
+	ReorderModelAlias(ctx context.Context, arg gen.ReorderModelAliasParams) ([]gen.ReorderModelAliasRow, error)
+	ClearModelAliasOrder(ctx context.Context, alias string) ([]gen.ClearModelAliasOrderRow, error)
 }
 
 // aliasRefresher is the resolver seam (models.Resolver.Refresh). nil-safe.
@@ -115,7 +130,28 @@ type upsertModelAliasRequest struct {
 	FallbackModels json.RawMessage `json:"fallback_models"` // absent keeps, null/[] clears, []string sets
 }
 
-// ModelAliasAdminHandler serves the three model-alias admin routes.
+// reorderModelAliasRequest (quick 261210-cw5): json.RawMessage separa order
+// AUSENTE (400) de null explícito (limpa a ordem) e de lista (grava a ordem).
+type reorderModelAliasRequest struct {
+	Order json.RawMessage `json:"order"`
+}
+
+// modelAliasOrderResponse é o corpo do 200 de Reorder: as linhas do alias já
+// na ordem nova.
+type modelAliasOrderResponse struct {
+	Alias string          `json:"alias"`
+	Rows  []ModelAliasRow `json:"rows"`
+}
+
+// modelAliasOrderMismatch é o corpo do 409 order_mismatch: o mesmo detalhe de
+// erro do envelope padrão mais os upstream_name atuais do alias, na ordem de
+// tentativa atual, para quem chamou poder recarregar.
+type modelAliasOrderMismatch struct {
+	Error                openai.ErrorDetail `json:"error"`
+	CurrentUpstreamNames []string           `json:"current_upstream_names"`
+}
+
+// ModelAliasAdminHandler serves the four model-alias admin routes.
 type ModelAliasAdminHandler struct {
 	q         modelAliasQueries
 	refresher aliasRefresher
@@ -342,6 +378,128 @@ func (h *ModelAliasAdminHandler) Delete(w http.ResponseWriter, r *http.Request) 
 	h.refresh(r.Context())
 	h.log.Info("model alias deleted", "alias", alias, "upstream", upstreamName)
 	w.WriteHeader(http.StatusNoContent)
+	obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "2xx").Inc()
+}
+
+// Reorder serves PUT /admin/model-aliases/{alias}/order (quick 261210-cw5).
+// Uma requisição = uma instrução SQL de gravação: a lista completa grava
+// priority = posição em todas as linhas do alias; null limpa a ordem. Nenhum
+// caminho de erro deixa ordem parcial, e o resolver só é atualizado quando a
+// gravação aconteceu.
+func (h *ModelAliasAdminHandler) Reorder(w http.ResponseWriter, r *http.Request) {
+	alias := chi.URLParam(r, "alias")
+	if err := validateAliasField("alias", alias, modelAliasMaxAliasLen); err != nil {
+		h.bad(w, "invalid_alias", err.Error())
+		return
+	}
+	var body reorderModelAliasRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err := dec.Decode(&body); err != nil {
+		h.bad(w, "invalid_body", "o corpo da requisição não é JSON válido (limite de 16 KiB)")
+		return
+	}
+	if len(body.Order) == 0 {
+		h.bad(w, "invalid_order", "order é obrigatório: lista com todos os upstream_name do alias, ou null para limpar a ordem")
+		return
+	}
+
+	// order: null → limpa a ordem própria do alias (volta à ordem global).
+	if isJSONNull(body.Order) {
+		rows, err := h.q.ClearModelAliasOrder(r.Context(), alias)
+		if err != nil {
+			h.log.Error("ClearModelAliasOrder failed", "alias", alias, "err", err)
+			httpx.WriteOpenAIError(w, http.StatusInternalServerError, "api_error", "model_alias_order_failed", "")
+			obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "5xx").Inc()
+			return
+		}
+		if len(rows) == 0 {
+			httpx.WriteOpenAIError(w, http.StatusNotFound, "invalid_request_error", "model_alias_not_found",
+				fmt.Sprintf("alias %q não tem nenhuma linha", alias))
+			obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "4xx").Inc()
+			return
+		}
+		out := make([]ModelAliasRow, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, toModelAliasRow(row.Alias, row.UpstreamName, row.Upstream, row.Target, row.ProviderPrefs, row.Priority, row.FallbackModels))
+		}
+		h.refresh(r.Context())
+		h.log.Info("model alias order set", "alias", alias, "rows", len(rows), "cleared", true)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(modelAliasOrderResponse{Alias: alias, Rows: out})
+		obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "2xx").Inc()
+		return
+	}
+
+	// order: lista → validada inteira ANTES do banco.
+	var order []string
+	if err := json.Unmarshal(body.Order, &order); err != nil {
+		h.bad(w, "invalid_order", "order deve ser lista de upstream_name (strings) ou null")
+		return
+	}
+	if len(order) == 0 {
+		h.bad(w, "invalid_order", "order não pode ser lista vazia; use null para limpar a ordem")
+		return
+	}
+	seen := make(map[string]struct{}, len(order))
+	for i, name := range order {
+		if err := validateAliasField(fmt.Sprintf("order[%d]", i), name, modelAliasMaxUpstreamLen); err != nil {
+			h.bad(w, "invalid_order", err.Error())
+			return
+		}
+		if _, dup := seen[name]; dup {
+			h.bad(w, "invalid_order", fmt.Sprintf("order[%d] repete o upstream_name %q", i, name))
+			return
+		}
+		seen[name] = struct{}{}
+	}
+
+	rows, err := h.q.ReorderModelAlias(r.Context(), gen.ReorderModelAliasParams{Alias: alias, UpstreamNames: order})
+	if err != nil {
+		h.log.Error("ReorderModelAlias failed", "alias", alias, "err", err)
+		httpx.WriteOpenAIError(w, http.StatusInternalServerError, "api_error", "model_alias_order_failed", "")
+		obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "5xx").Inc()
+		return
+	}
+	if len(rows) == 0 {
+		httpx.WriteOpenAIError(w, http.StatusNotFound, "invalid_request_error", "model_alias_not_found",
+			fmt.Sprintf("alias %q não tem nenhuma linha", alias))
+		obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "4xx").Inc()
+		return
+	}
+	if !rows[0].Applied {
+		// A lista não é exatamente o conjunto das linhas do alias: a instrução
+		// não gravou nada. Devolve os nomes atuais, na ordem de tentativa atual.
+		current := make([]string, 0, len(rows))
+		for _, row := range rows {
+			current = append(current, row.UpstreamName)
+		}
+		h.log.Warn("model alias order mismatch", "alias", alias, "requested", len(order), "current", len(current))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(modelAliasOrderMismatch{
+			Error: openai.ErrorDetail{
+				Message: "a lista order não corresponde às linhas atuais do alias; nada foi gravado",
+				Type:    "invalid_request_error",
+				Code:    "order_mismatch",
+			},
+			CurrentUpstreamNames: current,
+		})
+		obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "4xx").Inc()
+		return
+	}
+
+	// Gravado. A prioridade da resposta é a que a instrução gravou
+	// (new_priority, vinda do RETURNING) — row.Priority é o valor ANTERIOR.
+	out := make([]ModelAliasRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toModelAliasRow(row.Alias, row.UpstreamName, row.Upstream, row.Target, row.ProviderPrefs, row.NewPriority, row.FallbackModels))
+	}
+	h.refresh(r.Context())
+	h.log.Info("model alias order set", "alias", alias, "rows", len(rows), "cleared", false)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(modelAliasOrderResponse{Alias: alias, Rows: out})
 	obs.GatewayAdminRequests.WithLabelValues(modelAliasesRoute, "2xx").Inc()
 }
 
