@@ -5,6 +5,16 @@ FROM ai_gateway.prices
 WHERE valid_to IS NULL
 ORDER BY model, provider, unit;
 
+-- name: ListPricesAsOf :many
+-- Prices that were in force at instant $1 (valid_from <= $1 AND not yet
+-- expired). Used by `gatewayctl billing reconcile` to rebuild the cache weights
+-- of a PAST day with the prices of that day, not today's (quick 261210-rcd).
+SELECT id, model, provider, unit, unit_cost_usd, valid_from, valid_to, notes, created_at
+FROM ai_gateway.prices
+WHERE valid_from <= sqlc.arg(as_of)::timestamptz
+  AND (valid_to IS NULL OR valid_to > sqlc.arg(as_of)::timestamptz)
+ORDER BY model, provider, unit;
+
 -- name: ListAllPrices :many
 -- For `gatewayctl prices list --all` -- historical view.
 SELECT id, model, provider, unit, unit_cost_usd, valid_from, valid_to, notes, created_at

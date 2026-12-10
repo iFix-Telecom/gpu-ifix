@@ -12,6 +12,47 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getUsageCountersForDay = `-- name: GetUsageCountersForDay :one
+SELECT tokens_in, tokens_out, audio_seconds, embeds_count,
+       cost_local_phantom_brl, cost_external_brl, requests_count
+FROM ai_gateway.usage_counters
+WHERE tenant_id = $1
+  AND date = $2
+`
+
+type GetUsageCountersForDayParams struct {
+	TenantID uuid.UUID   `json:"tenant_id"`
+	Date     pgtype.Date `json:"date"`
+}
+
+type GetUsageCountersForDayRow struct {
+	TokensIn            int64          `json:"tokens_in"`
+	TokensOut           int64          `json:"tokens_out"`
+	AudioSeconds        int64          `json:"audio_seconds"`
+	EmbedsCount         int64          `json:"embeds_count"`
+	CostLocalPhantomBrl pgtype.Numeric `json:"cost_local_phantom_brl"`
+	CostExternalBrl     pgtype.Numeric `json:"cost_external_brl"`
+	RequestsCount       int64          `json:"requests_count"`
+}
+
+// Contador de UM dia qualquer (tenant, data civil em America/Sao_Paulo). Usado
+// pelo `gatewayctl billing reconcile` para comparar e corrigir dias passados
+// (quick 261210-rcd). Sem linha => pgx.ErrNoRows (o chamador trata como zero).
+func (q *Queries) GetUsageCountersForDay(ctx context.Context, arg GetUsageCountersForDayParams) (GetUsageCountersForDayRow, error) {
+	row := q.db.QueryRow(ctx, getUsageCountersForDay, arg.TenantID, arg.Date)
+	var i GetUsageCountersForDayRow
+	err := row.Scan(
+		&i.TokensIn,
+		&i.TokensOut,
+		&i.AudioSeconds,
+		&i.EmbedsCount,
+		&i.CostLocalPhantomBrl,
+		&i.CostExternalBrl,
+		&i.RequestsCount,
+	)
+	return i, err
+}
+
 const getUsageCountersMonth = `-- name: GetUsageCountersMonth :one
 SELECT
     COALESCE(SUM(tokens_in), 0)::bigint            AS tokens_in,
@@ -111,8 +152,9 @@ type ResetUsageCountersForReconcileParams struct {
 	RequestsCount       int64          `json:"requests_count"`
 }
 
-// Used by `gatewayctl billing reconcile --apply`: rewrites today's counter row
-// from the SUM(billing_events). Idempotent; safe to call repeatedly.
+// Used by `gatewayctl billing reconcile --apply`: rewrites the counter row of
+// (tenant, date) from the SUM(billing_events). Absolute overwrite (not a delta),
+// so it is idempotent and safe to call repeatedly, for today or any past day.
 func (q *Queries) ResetUsageCountersForReconcile(ctx context.Context, arg ResetUsageCountersForReconcileParams) error {
 	_, err := q.db.Exec(ctx, resetUsageCountersForReconcile,
 		arg.TenantID,
