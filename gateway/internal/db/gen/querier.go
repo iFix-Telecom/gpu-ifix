@@ -106,6 +106,10 @@ type Querier interface {
 	// Used by gatewayctl upstreams update/enable/disable to verify the name
 	// exists before mutating.
 	GetUpstreamByName(ctx context.Context, name string) (GetUpstreamByNameRow, error)
+	// Contador de UM dia qualquer (tenant, data civil em America/Sao_Paulo). Usado
+	// pelo `gatewayctl billing reconcile` para comparar e corrigir dias passados
+	// (quick 261210-rcd). Sem linha => pgx.ErrNoRows (o chamador trata como zero).
+	GetUsageCountersForDay(ctx context.Context, arg GetUsageCountersForDayParams) (GetUsageCountersForDayRow, error)
 	// Monthly quota check: SUM rows for the calendar month containing today
 	// in America/Sao_Paulo.
 	GetUsageCountersMonth(ctx context.Context, tenantID uuid.UUID) (GetUsageCountersMonthRow, error)
@@ -236,6 +240,10 @@ type Querier interface {
 	// The resolver does NOT depend on this ORDER BY (it re-derives the priority
 	// map itself); it only keeps `gatewayctl model-alias list` in routing order.
 	ListModelAliases(ctx context.Context) ([]ListModelAliasesRow, error)
+	// Prices that were in force at instant $1 (valid_from <= $1 AND not yet
+	// expired). Used by `gatewayctl billing reconcile` to rebuild the cache weights
+	// of a PAST day with the prices of that day, not today's (quick 261210-rcd).
+	ListPricesAsOf(ctx context.Context, asOf time.Time) ([]AiGatewayPrice, error)
 	// Used by `gatewayctl primary lifecycles --since N --limit M` (Plan 06.6-09).
 	// Excludes the events JSONB column (callers fetch via id when needed) so the
 	// listing is compact for tabwriter rendering. Mirrors ListEmergencyLifecycles
@@ -266,8 +274,9 @@ type Querier interface {
 	// (used by cost calculation: hours_active = ended_at - first_health_pass_at).
 	// Appends an event to the JSONB timeline.
 	MarkPrimaryLifecycleHealthy(ctx context.Context, arg MarkPrimaryLifecycleHealthyParams) error
-	// Used by `gatewayctl billing reconcile --apply`: rewrites today's counter row
-	// from the SUM(billing_events). Idempotent; safe to call repeatedly.
+	// Used by `gatewayctl billing reconcile --apply`: rewrites the counter row of
+	// (tenant, date) from the SUM(billing_events). Absolute overwrite (not a delta),
+	// so it is idempotent and safe to call repeatedly, for today or any past day.
 	ResetUsageCountersForReconcile(ctx context.Context, arg ResetUsageCountersForReconcileParams) error
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) error
 	// Quick 260930-wpv: revoke + devolve o key_lookup_hash para invalidar o cache
