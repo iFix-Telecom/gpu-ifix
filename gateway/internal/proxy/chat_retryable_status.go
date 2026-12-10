@@ -8,13 +8,24 @@
 // status transitórios do provedor no sentinel errUpstreamRetryable, e o
 // ErrorHandler sentinel-aware + dispatcher fazem o resto (suprimir escrita,
 // contar breaker, avançar ao próximo candidato).
+//
+// Exceção do 404 (quick 261210-cl9): 404 NÃO está em chatRetryableStatuses,
+// mas o 404 cujo corpo identifica rejeição pelo FILTRO DE ROTEAMENTO do
+// roteador externo (preferências da linha do alias — max_price,
+// quantizations, order sem fallback, only — sem endpoint elegível) também
+// cascateia: outra linha do alias, com outras preferências, pode atender.
+// Esse 404 NÃO conta no breaker (SkipBreaker): é decisão de roteamento da
+// linha do alias, não degradação do upstream, que é compartilhado por vários
+// aliases. Qualquer outro 404 segue ao cliente como antes.
 package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // chatErrorPeekMax limita quanto do corpo de erro do upstream é lido para ser
@@ -33,6 +44,10 @@ const chatErrorPeekMax = 8 << 10 // 8 KiB
 // 400 (e demais 4xx de validação) fica FORA de propósito (T-23-14): um request
 // inválido seria inválido nos três saltos — cascatear só triplicaria custo e
 // latência para o mesmo 400.
+//
+// 404 também fica FORA do mapa. A única exceção é o 404 de filtro de
+// roteamento (isRoutingFilter404, quick 261210-cl9), detectado pelo corpo e
+// emitido com SkipBreaker() == true; todo outro 404 segue ao cliente.
 var chatRetryableStatuses = map[int]bool{
 	402: true,
 	429: true,
@@ -104,13 +119,62 @@ func ExternalChatInterceptors(final bool, rest ...ProxyResponseInterceptor) Prox
 	return composedInterceptor(ComposeInterceptors(ics...))
 }
 
+// Prefixos de error.message que o roteador externo usa quando o filtro de
+// roteamento da linha do alias não deixa endpoint elegível (medidos no
+// OpenRouter em 2026-12-10, quick 261210-cl9).
+const (
+	routingNoEndpointsPrefix = "No endpoints found"
+	routingNoProvidersPrefix = "No allowed providers are available"
+)
+
+// Formas textuais dos mesmos prefixos, para o peek truncado que não fecha
+// como JSON (error.message é o primeiro campo do envelope).
+var (
+	routingNoEndpointsNeedle = []byte(`"message":"` + routingNoEndpointsPrefix)
+	routingNoProvidersNeedle = []byte(`"message":"` + routingNoProvidersPrefix)
+)
+
+// routingErrorEnvelope é o mínimo do envelope de erro lido para classificar
+// um 404.
+type routingErrorEnvelope struct {
+	Error struct {
+		Message  string `json:"message"`
+		Metadata struct {
+			FailedRoutingStep string `json:"failed_routing_step"`
+		} `json:"metadata"`
+	} `json:"error"`
+}
+
+// isRoutingFilter404 diz se o prefixo do corpo de um 404 identifica rejeição
+// pelo filtro de roteamento do roteador externo. Duas camadas, só sobre o
+// peek (≤ chatErrorPeekMax, sem regex):
+//
+//  1. JSON fechou: error.message começa com um dos prefixos de roteamento OU
+//     error.metadata.failed_routing_step não é vazio. Se fechou e não casou,
+//     é 404 comum (não cai na camada textual).
+//  2. JSON não fechou (corpo truncado ou forma diferente): busca textual por
+//     "message":"<prefixo>" no peek.
+func isRoutingFilter404(peek []byte) bool {
+	var env routingErrorEnvelope
+	if err := json.Unmarshal(peek, &env); err == nil {
+		msg := strings.TrimSpace(env.Error.Message)
+		return strings.HasPrefix(msg, routingNoEndpointsPrefix) ||
+			strings.HasPrefix(msg, routingNoProvidersPrefix) ||
+			env.Error.Metadata.FailedRoutingStep != ""
+	}
+	return bytes.Contains(peek, routingNoEndpointsNeedle) ||
+		bytes.Contains(peek, routingNoProvidersNeedle)
+}
+
 // Intercept aplica os gates do mais barato ao mais caro e só toca o corpo
-// quando a resposta vai de fato cascatear.
+// quando a resposta pode de fato cascatear (status retryable, ou 404 a
+// classificar pelo corpo).
 func (chatRetryableStatusInterceptor) Intercept(resp *http.Response) error {
 	if resp == nil || resp.Request == nil {
 		return nil
 	}
-	if !chatRetryableStatuses[resp.StatusCode] {
+	routing := resp.StatusCode == http.StatusNotFound
+	if !chatRetryableStatuses[resp.StatusCode] && !routing {
 		return nil
 	}
 	// Ninguém re-roteia (proxy standalone / caminho sem dispatchTo): o
@@ -119,15 +183,28 @@ func (chatRetryableStatusInterceptor) Intercept(resp *http.Response) error {
 		return nil
 	}
 	var peek []byte
+	var readErr error
 	if resp.Body != nil {
-		var err error
-		peek, err = io.ReadAll(io.LimitReader(resp.Body, chatErrorPeekMax))
+		peek, readErr = io.ReadAll(io.LimitReader(resp.Body, chatErrorPeekMax))
 		orig := resp.Body
 		resp.Body = restoredBody{Reader: io.MultiReader(bytes.NewReader(peek), orig), orig: orig}
-		if err != nil {
-			// Corpo ilegível: ainda cascateia (o status já basta), sem corpo.
-			peek = nil
+	}
+	if routing {
+		// 404: só cascateia com evidência no corpo; sem ela (corpo ilegível
+		// ou outro 404) o status segue ao cliente com o corpo restaurado.
+		if readErr != nil || !isRoutingFilter404(peek) {
+			return nil
 		}
+		return &chatUpstreamStatusError{
+			status:      resp.StatusCode,
+			body:        peek,
+			contentType: resp.Header.Get("Content-Type"),
+			skipBreaker: true,
+		}
+	}
+	if readErr != nil {
+		// Corpo ilegível: ainda cascateia (o status já basta), sem corpo.
+		peek = nil
 	}
 	return &chatUpstreamStatusError{
 		status:      resp.StatusCode,
@@ -141,10 +218,16 @@ func (chatRetryableStatusInterceptor) Intercept(resp *http.Response) error {
 // supressão de escrita no ErrorHandler) e o ErrorHandler copia
 // status/corpo/content-type para o dispatchResult, de onde o dispatcher
 // devolve o ÚLTIMO erro real quando a cadeia se esgota.
+//
+// skipBreaker é true só para o 404 de filtro de roteamento (quick
+// 261210-cl9): cascateia sem registrar falha no breaker do upstream
+// (contrato breakerSkipper / countsAsBreakerFailure do dispatcher). Para
+// 402/429/5xx fica false — a falha conta no breaker, como antes.
 type chatUpstreamStatusError struct {
 	status      int
 	body        []byte
 	contentType string
+	skipBreaker bool
 }
 
 func (e *chatUpstreamStatusError) Error() string {
@@ -162,3 +245,7 @@ func (e *chatUpstreamStatusError) Body() []byte { return e.body }
 
 // ContentType é o Content-Type da resposta de erro do upstream.
 func (e *chatUpstreamStatusError) ContentType() string { return e.contentType }
+
+// SkipBreaker implementa breakerSkipper (dispatcher.go): true só no 404 de
+// filtro de roteamento.
+func (e *chatUpstreamStatusError) SkipBreaker() bool { return e.skipBreaker }
