@@ -90,8 +90,9 @@ func at0040(t *testing.T, ctx context.Context, cleanupSQL ...string) *pgxpool.Po
 	pool, _ := freshSchema(t, ctx)
 	// 0044 (model_aliases priority/fallback_models) HEAD bump: Down(3)→Down(4).
 	// 0045 (haiku max_tokens_in) HEAD bump: Down(4)→Down(5).
-	if err := db.Down(ctx, pool, 5); err != nil {
-		t.Fatalf("db.Down(5) revert 0045+0044+0043+0042+0041: %v", err)
+	// 0046 (tenants daily_cost_alert) HEAD bump: Down(5)→Down(6).
+	if err := db.Down(ctx, pool, 6); err != nil {
+		t.Fatalf("db.Down(6) revert 0046+0045+0044+0043+0042+0041: %v", err)
 	}
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -235,8 +236,9 @@ func TestMigration0041_UpDown(t *testing.T) {
 	// Down(2) → estado 0040.
 	// 0044 (model_aliases priority/fallback_models) HEAD bump: Down(3)→Down(4).
 	// 0045 (haiku max_tokens_in) HEAD bump: Down(4)→Down(5).
-	if err := db.Down(ctx, pool, 5); err != nil {
-		t.Fatalf("db.Down(5): %v", err)
+	// 0046 (tenants daily_cost_alert) HEAD bump: Down(5)→Down(6).
+	if err := db.Down(ctx, pool, 6); err != nil {
+		t.Fatalf("db.Down(6): %v", err)
 	}
 	pool.Reset()
 	chat, _ := upstreamRow(t, ctx, pool, "openrouter-chat")
@@ -331,8 +333,9 @@ func TestMigration0041_TTSDivergentPriorities(t *testing.T) {
 	// Down restaura as prioridades divergentes originais.
 	// 0044 (model_aliases priority/fallback_models) HEAD bump: Down(3)→Down(4).
 	// 0045 (haiku max_tokens_in) HEAD bump: Down(4)→Down(5).
-	if err := db.Down(ctx, pool, 5); err != nil {
-		t.Fatalf("db.Down(5): %v", err)
+	// 0046 (tenants daily_cost_alert) HEAD bump: Down(5)→Down(6).
+	if err := db.Down(ctx, pool, 6); err != nil {
+		t.Fatalf("db.Down(6): %v", err)
 	}
 	got := ttsTier1(t, ctx, pool)
 	if got["kokoro-tts"] != 0 || got["local-tts"] != 5 || len(got) != 2 {

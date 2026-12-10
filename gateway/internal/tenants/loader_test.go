@@ -260,3 +260,48 @@ func TestLLMEffortByTenantID(t *testing.T) {
 		t.Errorf("após reload: got %q, want off", got)
 	}
 }
+
+// quick 261210-acd: o limite diário de custo vem de tenants.daily_cost_alert_brl
+// (NUMERIC) e vira float64 no snapshot; NULL vira 0 (= sem alerta).
+func TestRefresh_DailyCostAlertBRL(t *testing.T) {
+	num := func(s string) pgtype.Numeric {
+		var n pgtype.Numeric
+		if err := n.Scan(s); err != nil {
+			t.Fatalf("numeric %q: %v", s, err)
+		}
+		return n
+	}
+	cases := []struct {
+		name string
+		in   pgtype.Numeric
+		want float64
+	}{
+		{"cinquenta", num("50.00"), 50},
+		{"centavos", num("12.34"), 12.34},
+		{"null vira zero", pgtype.Numeric{}, 0},
+		{"nan vira zero", pgtype.Numeric{NaN: true, Valid: true}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.New()
+			l := &Loader{
+				q: &fakeLoaderQueries{rows: []gen.ListTenantsForLoaderRow{{
+					ID: id, Slug: "ca-" + tc.name, Status: "active", Mode: "24/7",
+					ScheduleTimezone: "America/Sao_Paulo", DailyCostAlertBrl: tc.in,
+				}}},
+				log:       silentLog(),
+				defaultTZ: time.UTC,
+			}
+			if err := l.Refresh(context.Background()); err != nil {
+				t.Fatalf("Refresh: %v", err)
+			}
+			cfg, err := l.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if cfg.DailyCostAlertBRL != tc.want {
+				t.Errorf("DailyCostAlertBRL = %v, want %v", cfg.DailyCostAlertBRL, tc.want)
+			}
+		})
+	}
+}

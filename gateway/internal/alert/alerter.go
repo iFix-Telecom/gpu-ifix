@@ -147,6 +147,10 @@ func (a *Alerter) Run(ctx context.Context) {
 			redisx.PrimaryEventsChannel,
 			// Card 17u65kmhj0r: prompt acima do degrau 5× do Haiku.
 			redisx.LongContextEventsChannel,
+			// quick 261210-acd: custo diário do tenant acima do limite. Canal novo
+			// precisa estar AQUI, senão o alerta nunca sai (mesma armadilha do
+			// PrimaryEventsChannel acima); o teste ponta a ponta é a trava.
+			redisx.CostAlertEventsChannel,
 		)
 		ch := ps.Channel()
 		drained := false

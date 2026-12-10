@@ -382,6 +382,54 @@ func (q *Queries) SumEconomyTokensRange(ctx context.Context, arg SumEconomyToken
 	return i, err
 }
 
+const sumExternalCashByTenantRange = `-- name: SumExternalCashByTenantRange :many
+SELECT
+    tenant_id,
+    COALESCE(SUM(cost_external_brl) FILTER (WHERE upstream <> 'anthropic-haiku'), 0)::numeric(20,6) AS external_cash_brl
+FROM ai_gateway.billing_events
+WHERE tenant_id = ANY($1::uuid[])
+  AND ts >= $2::timestamptz
+  AND ts <  $3::timestamptz
+GROUP BY tenant_id
+`
+
+type SumExternalCashByTenantRangeParams struct {
+	TenantIds []uuid.UUID `json:"tenant_ids"`
+	FromTs    time.Time   `json:"from_ts"`
+	ToTs      time.Time   `json:"to_ts"`
+}
+
+type SumExternalCashByTenantRangeRow struct {
+	TenantID        uuid.UUID      `json:"tenant_id"`
+	ExternalCashBrl pgtype.Numeric `json:"external_cash_brl"`
+}
+
+// quick 261210-acd: custo externo EM CAIXA por tenant numa janela, para o alerta
+// de custo diário. Mesma definição de "caixa" de SumEconomyTokensRange (acima):
+// exclui o Haiku pago com créditos (upstream anthropic-haiku) e o phantom do
+// self-hosted (cost_local_phantom_brl nem é lido). Intervalo semiaberto
+// [from_ts, to_ts). Tenant sem evento na janela não aparece (o chamador trata
+// como 0). Usa o índice (tenant_id, ts DESC).
+func (q *Queries) SumExternalCashByTenantRange(ctx context.Context, arg SumExternalCashByTenantRangeParams) ([]SumExternalCashByTenantRangeRow, error) {
+	rows, err := q.db.Query(ctx, sumExternalCashByTenantRange, arg.TenantIds, arg.FromTs, arg.ToTs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SumExternalCashByTenantRangeRow
+	for rows.Next() {
+		var i SumExternalCashByTenantRangeRow
+		if err := rows.Scan(&i.TenantID, &i.ExternalCashBrl); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const sumPhantomAllTenantsByDate = `-- name: SumPhantomAllTenantsByDate :many
 SELECT
     (ts AT TIME ZONE 'America/Sao_Paulo')::date AS date,
