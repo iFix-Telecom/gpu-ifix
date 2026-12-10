@@ -381,3 +381,103 @@ describe("ModelosControls — row dialog", () => {
     });
   });
 });
+
+describe("ModelosControls — diálogo", () => {
+  function openEdit(name: string): HTMLElement {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name }));
+    return screen.getByRole("dialog");
+  }
+
+  function targetOf(dialog: HTMLElement): HTMLElement {
+    return within(dialog).getByPlaceholderText(/ex\.: deepseek/);
+  }
+
+  it("Limpar tudo turns the routing off and the row is saved without preferences", async () => {
+    const dialog = openEdit("Editar research → openrouter-chat");
+    const routing = within(dialog).getByRole("switch", { name: /Roteamento de provedor/ });
+    expect(routing).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Limpar tudo" }));
+    expect(routing).toHaveAttribute("aria-checked", "false");
+    // Off = the row uses the global pin: the editor is gone, not left empty.
+    expect(within(dialog).queryByRole("button", { name: "Limpar tudo" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(mocks.upsert).toHaveBeenCalledTimes(1));
+    expect(mocks.upsert.mock.calls[0][0]).toMatchObject({
+      alias: "research",
+      upstreamName: "openrouter-chat",
+      providerPrefs: null,
+    });
+  });
+
+  it("routing switched on with no field set is saved as no preferences, not refused", async () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("switch", { name: /Roteamento de provedor/ }));
+    expect(within(dialog).getByText("sem preferências")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(mocks.upsert).toHaveBeenCalledTimes(1));
+    expect(mocks.upsert.mock.calls[0][0].providerPrefs).toBeNull();
+    await waitFor(() => expect(mocks.toastSuccess).toHaveBeenCalledTimes(1));
+  });
+
+  it("Esc with unsaved changes asks first, and Continuar editando goes back to the form", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const confirm = screen.getByRole("alertdialog");
+    expect(confirm).toHaveTextContent("Descartar alterações?");
+    expect(confirm).toHaveTextContent("As mudanças desta linha não foram salvas.");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Continuar editando" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(targetOf(screen.getByRole("dialog"))).toHaveValue("outro/modelo");
+  });
+
+  it("Descartar closes the dialog and saves nothing", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Descartar" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
+  it("Esc without changes closes right away", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a change that was undone is not a change", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.change(targetOf(dialog), { target: { value: "deepseek/deepseek-v4.1-flash" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Cancelar and the X ask too when there are unsaved changes", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Continuar editando" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" }));
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Descartar alterações?");
+  });
+
+  it("Cancelar without changes closes right away", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a changed routing preference counts as an unsaved change", () => {
+    const dialog = openEdit("Editar research → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("switch", { name: /zdr/ }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Descartar alterações?");
+  });
+});

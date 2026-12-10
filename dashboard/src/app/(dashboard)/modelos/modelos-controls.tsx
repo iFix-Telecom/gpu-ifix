@@ -93,10 +93,10 @@ import {
   type UpstreamRow,
 } from "@/lib/gateway";
 import {
+  normalizeProviderPrefsDraft,
   PROVIDER_PREFS_UPSTREAMS,
   type ProviderPrefs,
   summarizeProviderPrefs,
-  validateProviderPrefs,
 } from "@/lib/provider-prefs";
 
 const GENERIC_ERROR =
@@ -970,6 +970,21 @@ function AliasDialog({
   const [prefs, setPrefs] = useState<ProviderPrefs>(row?.provider_prefs ?? {});
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  // Everything the form edits, as one comparable string. The first one is
+  // kept as it was when the dialog opened; a draft that differs from it has
+  // changes that closing would throw away.
+  const draft = JSON.stringify({ alias, upstreamName, target, fallback, prefsEnabled, prefs });
+  const [openedWith] = useState(draft);
+  const dirty = draft !== openedWith;
+
+  // Every way out that is not "Salvar" (X, Esc, click outside, Cancelar).
+  function requestClose() {
+    if (pending) return;
+    if (dirty) setConfirmDiscard(true);
+    else onClose();
+  }
 
   const cleanAlias = alias.trim();
   const cleanTarget = target.trim();
@@ -1036,7 +1051,8 @@ function AliasDialog({
     let providerPrefs: ProviderPrefs | null = null;
     if (isOpenRouter && prefsEnabled) {
       try {
-        providerPrefs = validateProviderPrefs(prefs);
+        // No field set = no preferences: saved as null, same as switched off.
+        providerPrefs = normalizeProviderPrefsDraft(prefs);
       } catch (e) {
         setError((e as Error).message);
         return;
@@ -1070,7 +1086,12 @@ function AliasDialog({
       : "Novo alias";
 
   return (
-    <Dialog open onOpenChange={(o) => !o && !pending && onClose()}>
+    <Dialog
+      open
+      onOpenChange={(o) => {
+        if (!o) requestClose();
+      }}
+    >
       <DialogContent className="flex max-h-[90vh] flex-col sm:max-w-[920px]">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -1180,7 +1201,18 @@ function AliasDialog({
                 </span>
                 <Switch checked={prefsEnabled} disabled={pending} onCheckedChange={setPrefsEnabled} />
               </label>
-              {prefsEnabled && <ProviderPrefsEditor value={prefs} onChange={setPrefs} disabled={pending} />}
+              {prefsEnabled && (
+                <ProviderPrefsEditor
+                  value={prefs}
+                  onChange={setPrefs}
+                  disabled={pending}
+                  // Nothing left to route by: same as switching the routing off.
+                  onClear={() => {
+                    setPrefs({});
+                    setPrefsEnabled(false);
+                  }}
+                />
+              )}
             </div>
           )}
         </div>
@@ -1192,7 +1224,7 @@ function AliasDialog({
         )}
 
         <DialogFooter>
-          <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
+          <Button type="button" variant="outline" disabled={pending} onClick={requestClose}>
             Cancelar
           </Button>
           <Button type="button" disabled={!canSave} onClick={() => void save()}>
@@ -1200,6 +1232,22 @@ function AliasDialog({
           </Button>
         </DialogFooter>
       </DialogContent>
+
+      {/* Opens on top of the form, which stays as it is underneath. */}
+      <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Descartar alterações?</AlertDialogTitle>
+            <AlertDialogDescription>As mudanças desta linha não foram salvas.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Continuar editando</AlertDialogCancel>
+            <AlertDialogAction variant="destructive-solid" onClick={() => onClose()}>
+              Descartar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }
