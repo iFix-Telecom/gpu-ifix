@@ -11,6 +11,61 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clearModelAliasOrder = `-- name: ClearModelAliasOrder :many
+WITH upd AS (
+    UPDATE ai_gateway.model_aliases m
+    SET priority = NULL
+    WHERE m.alias = $1
+    RETURNING m.alias, m.upstream, m.target, m.upstream_name, m.provider_prefs, m.priority, m.fallback_models
+)
+SELECT upd.alias, upd.upstream, upd.target, upd.upstream_name, upd.provider_prefs, upd.priority, upd.fallback_models
+FROM upd
+LEFT JOIN ai_gateway.upstreams u ON u.name = upd.upstream_name
+ORDER BY u.tier NULLS LAST, u.tier_priority NULLS LAST, upd.upstream_name
+`
+
+type ClearModelAliasOrderRow struct {
+	Alias          string      `json:"alias"`
+	Upstream       string      `json:"upstream"`
+	Target         string      `json:"target"`
+	UpstreamName   string      `json:"upstream_name"`
+	ProviderPrefs  []byte      `json:"provider_prefs"`
+	Priority       pgtype.Int4 `json:"priority"`
+	FallbackModels []string    `json:"fallback_models"`
+}
+
+// quick 261210-cw5: limpa a ordem própria de UM alias (priority NULL em todas
+// as linhas) em uma única instrução. Zero linhas = alias inexistente. As linhas
+// voltam na ordem global (tier, tier_priority), a mesma de ListModelAliases
+// para um alias sem priority.
+func (q *Queries) ClearModelAliasOrder(ctx context.Context, alias string) ([]ClearModelAliasOrderRow, error) {
+	rows, err := q.db.Query(ctx, clearModelAliasOrder, alias)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ClearModelAliasOrderRow
+	for rows.Next() {
+		var i ClearModelAliasOrderRow
+		if err := rows.Scan(
+			&i.Alias,
+			&i.Upstream,
+			&i.Target,
+			&i.UpstreamName,
+			&i.ProviderPrefs,
+			&i.Priority,
+			&i.FallbackModels,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteModelAlias = `-- name: DeleteModelAlias :exec
 DELETE FROM ai_gateway.model_aliases WHERE alias = $1 AND upstream_name = $2
 `
@@ -104,6 +159,104 @@ func (q *Queries) ListModelAliases(ctx context.Context) ([]ListModelAliasesRow, 
 			&i.ProviderPrefs,
 			&i.Priority,
 			&i.FallbackModels,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const reorderModelAlias = `-- name: ReorderModelAlias :many
+WITH wanted AS (
+    SELECT w.upstream_name, (w.ord - 1)::int AS pos
+    FROM unnest($2::text[]) WITH ORDINALITY AS w(upstream_name, ord)
+),
+cur AS (
+    SELECT m.upstream_name
+    FROM ai_gateway.model_aliases m
+    WHERE m.alias = $1
+),
+verdict AS (
+    SELECT ((SELECT count(*) FROM cur) = (SELECT count(*) FROM wanted)
+            AND NOT EXISTS (
+                SELECT 1 FROM cur c
+                WHERE NOT EXISTS (SELECT 1 FROM wanted w WHERE w.upstream_name = c.upstream_name)
+            ))::boolean AS ok
+),
+upd AS (
+    UPDATE ai_gateway.model_aliases m
+    SET priority = w.pos
+    FROM wanted w, verdict v
+    WHERE m.alias = $1
+      AND m.upstream_name = w.upstream_name
+      AND v.ok
+    RETURNING m.upstream_name, m.priority
+)
+SELECT m.alias, m.upstream, m.target, m.upstream_name, m.provider_prefs,
+       m.priority, m.fallback_models,
+       upd.priority AS new_priority,
+       v.ok AS applied
+FROM ai_gateway.model_aliases m
+CROSS JOIN verdict v
+LEFT JOIN upd ON upd.upstream_name = m.upstream_name
+LEFT JOIN ai_gateway.upstreams u ON u.name = m.upstream_name
+WHERE m.alias = $1
+ORDER BY upd.priority NULLS LAST, m.priority NULLS LAST, u.tier NULLS LAST, u.tier_priority NULLS LAST, m.upstream_name
+`
+
+type ReorderModelAliasParams struct {
+	Alias         string   `json:"alias"`
+	UpstreamNames []string `json:"upstream_names"`
+}
+
+type ReorderModelAliasRow struct {
+	Alias          string      `json:"alias"`
+	Upstream       string      `json:"upstream"`
+	Target         string      `json:"target"`
+	UpstreamName   string      `json:"upstream_name"`
+	ProviderPrefs  []byte      `json:"provider_prefs"`
+	Priority       pgtype.Int4 `json:"priority"`
+	FallbackModels []string    `json:"fallback_models"`
+	NewPriority    pgtype.Int4 `json:"new_priority"`
+	Applied        bool        `json:"applied"`
+}
+
+// quick 261210-cw5: grava a ordem completa de UM alias em uma única instrução
+// (tudo ou nada). upstream_names = TODAS as linhas do alias, na ordem desejada;
+// cada linha recebe priority = posição (0, 1, 2…).
+//   - verdict.ok = a lista é exatamente o conjunto das linhas atuais do alias
+//     (mesmo tamanho + toda linha atual está na lista; com item repetido isso
+//     nunca é verdadeiro). O UPDATE só toca linhas quando ok.
+//   - Retorno: as linhas atuais do alias. Zero linhas = alias inexistente.
+//     applied=false = lista não bate, NADA foi gravado (as linhas vêm na ordem
+//     de tentativa atual). applied=true = gravado; new_priority é o valor
+//     gravado e a ordem do retorno é a nova.
+//   - O SELECT externo enxerga o snapshot ANTERIOR ao UPDATE (mesma regra de
+//     RevokeAPIKeyReturningHash): m.priority é o valor antigo; o valor novo só
+//     existe em upd (RETURNING), exposto como new_priority.
+func (q *Queries) ReorderModelAlias(ctx context.Context, arg ReorderModelAliasParams) ([]ReorderModelAliasRow, error) {
+	rows, err := q.db.Query(ctx, reorderModelAlias, arg.Alias, arg.UpstreamNames)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReorderModelAliasRow
+	for rows.Next() {
+		var i ReorderModelAliasRow
+		if err := rows.Scan(
+			&i.Alias,
+			&i.Upstream,
+			&i.Target,
+			&i.UpstreamName,
+			&i.ProviderPrefs,
+			&i.Priority,
+			&i.FallbackModels,
+			&i.NewPriority,
+			&i.Applied,
 		); err != nil {
 			return nil, err
 		}

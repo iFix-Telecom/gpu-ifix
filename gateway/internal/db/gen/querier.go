@@ -13,6 +13,11 @@ import (
 )
 
 type Querier interface {
+	// quick 261210-cw5: limpa a ordem própria de UM alias (priority NULL em todas
+	// as linhas) em uma única instrução. Zero linhas = alias inexistente. As linhas
+	// voltam na ordem global (tier, tier_priority), a mesma de ListModelAliases
+	// para um alias sem priority.
+	ClearModelAliasOrder(ctx context.Context, alias string) ([]ClearModelAliasOrderRow, error)
 	// Fecha o lifecycle aberto. Guardado por `ended_at IS NULL`: um stop repetido
 	// (retry do publisher best-effort) afeta 0 linhas e NÃO sobrescreve o custo.
 	CloseAuxPodLifecycle(ctx context.Context, arg CloseAuxPodLifecycleParams) (int64, error)
@@ -266,6 +271,20 @@ type Querier interface {
 	// (used by cost calculation: hours_active = ended_at - first_health_pass_at).
 	// Appends an event to the JSONB timeline.
 	MarkPrimaryLifecycleHealthy(ctx context.Context, arg MarkPrimaryLifecycleHealthyParams) error
+	// quick 261210-cw5: grava a ordem completa de UM alias em uma única instrução
+	// (tudo ou nada). upstream_names = TODAS as linhas do alias, na ordem desejada;
+	// cada linha recebe priority = posição (0, 1, 2…).
+	//   * verdict.ok = a lista é exatamente o conjunto das linhas atuais do alias
+	//     (mesmo tamanho + toda linha atual está na lista; com item repetido isso
+	//     nunca é verdadeiro). O UPDATE só toca linhas quando ok.
+	//   * Retorno: as linhas atuais do alias. Zero linhas = alias inexistente.
+	//     applied=false = lista não bate, NADA foi gravado (as linhas vêm na ordem
+	//     de tentativa atual). applied=true = gravado; new_priority é o valor
+	//     gravado e a ordem do retorno é a nova.
+	//   * O SELECT externo enxerga o snapshot ANTERIOR ao UPDATE (mesma regra de
+	//     RevokeAPIKeyReturningHash): m.priority é o valor antigo; o valor novo só
+	//     existe em upd (RETURNING), exposto como new_priority.
+	ReorderModelAlias(ctx context.Context, arg ReorderModelAliasParams) ([]ReorderModelAliasRow, error)
 	// Used by `gatewayctl billing reconcile --apply`: rewrites today's counter row
 	// from the SUM(billing_events). Idempotent; safe to call repeatedly.
 	ResetUsageCountersForReconcile(ctx context.Context, arg ResetUsageCountersForReconcileParams) error
