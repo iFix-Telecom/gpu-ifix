@@ -50,6 +50,11 @@ tenant=autoloop date=2026-12-08                                                 
 
 Os números do exemplo são os informados no pedido, usados como dados de teste. **Não li o banco de produção.**
 
+**CI** (PR #40, run `48556554947`,): `Go unit tests + sqlc codegen verify` = success (o `sqlc generate` do CI bate com o gen commitado);
+`Integration tests (testcontainers-go)` = success, com `--- PASS: TestBillingReconcileDrift` (hoje, comportamento anterior) e
+`--- PASS: TestBillingReconcilePastDay`; `go test -tags=integration ./gateway/cmd/gatewayctl/...` rodou `TestResolveReconcileRange` e os demais.
+Fonte: `gh api repos/iFix-Telecom/gpu-ifix/actions/jobs/149188426399/logs`.
+
 **Fórmula do contador** (código; ver CONTEXT): `usage_counters.tokens_in` = `max(0, in − cr − cw) + round(cr × w_read) + round(cw × w_write)`
 por evento, com `w = preço(cache_x_token)/preço(input_token)` do mesmo (model, provider), peso 1 sem preço ou sem
 cache; `tokens_out` = cru, sem ponderação; `requests_count` +1 por evento; dia do contador = data do flush em SP.
@@ -59,7 +64,6 @@ cache; `tokens_out` = cru, sem ponderação; `requests_count` +1 por evento; dia
 - HIPÓTESE: `tokens_in` de `autoloop` em 08/12 também diverge. NÃO SEI: o código só mostra que o contador pondera cache
   e o billing guarda o cru, então `SUM(billing.tokens_in)` ≠ contador por desenho quando há cache; se o contador de 08/12 está
   certo ou errado em `tokens_in` só o dry-run em produção (tabela por campo) responde.
-- HIPÓTESE: o `go test` de integração passa no CI (`TestBillingReconcilePastDay`). Só compilou aqui. Evidência: o run do CI do PR.
 - HIPÓTESE: nenhum timer/cron externo chama `billing reconcile` com `--to` no futuro (agora recusado, exit 2). Não achei chamada
   no repo (`grep -rn "billing reconcile"` no repositório inteiro: só planning, queries e o teste de integração), mas timers do worker-vm não foram inspecionados.
 - Diferença de arredondamento por grupo (ver CONTEXT, item 4) não foi medida em produção.
