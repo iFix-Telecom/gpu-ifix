@@ -2063,6 +2063,7 @@ func buildRouter(log *slog.Logger, startedAt time.Time, verifier *auth.Verifier,
 			adminRouter.Method(http.MethodGet, "/model-aliases", http.HandlerFunc(px.adminModelAliasHandler.List))
 			adminRouter.Method(http.MethodPut, "/model-aliases", http.HandlerFunc(px.adminModelAliasHandler.Upsert))
 			adminRouter.Method(http.MethodDelete, "/model-aliases/{alias}/{upstream}", http.HandlerFunc(px.adminModelAliasHandler.Delete))
+			adminRouter.Method(http.MethodPut, "/model-aliases/{alias}/order", http.HandlerFunc(px.adminModelAliasHandler.Reorder))
 		}
 		if px.adminUpstreamHandler != nil {
 			adminRouter.Method(http.MethodGet, "/upstreams", http.HandlerFunc(px.adminUpstreamHandler.List))
