@@ -72,9 +72,9 @@ import {
   setTenantProviderPrefs,
 } from "@/lib/admin-actions";
 import {
+  normalizeProviderPrefsDraft,
   type ProviderPrefs,
   summarizeProviderPrefs,
-  validateProviderPrefs,
 } from "@/lib/provider-prefs";
 import {
   fetchTenantKeys,
@@ -757,7 +757,9 @@ function TenantPrefsDialog({
     let providerPrefs: ProviderPrefs | null = null;
     if (!clear) {
       try {
-        providerPrefs = validateProviderPrefs(prefs);
+        // A draft with no field set is saved as null: same effect as
+        // "Remover roteamento".
+        providerPrefs = normalizeProviderPrefsDraft(prefs);
       } catch (e) {
         setError((e as Error).message);
         return;
@@ -766,7 +768,9 @@ function TenantPrefsDialog({
     setPending(true);
     try {
       await setTenantProviderPrefs({ slug: tenant.slug, providerPrefs });
-      toast.success(clear ? "Roteamento removido — tenant volta a herdar." : "Roteamento do tenant salvo.");
+      toast.success(
+        providerPrefs === null ? "Roteamento removido — tenant volta a herdar." : "Roteamento do tenant salvo.",
+      );
       await onSaved();
       onClose();
     } catch (e) {

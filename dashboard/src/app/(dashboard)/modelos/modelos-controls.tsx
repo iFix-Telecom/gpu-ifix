@@ -27,7 +27,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { FallbackModelsEditor } from "@/components/fallback-models-editor";
@@ -44,13 +44,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -99,10 +93,10 @@ import {
   type UpstreamRow,
 } from "@/lib/gateway";
 import {
+  normalizeProviderPrefsDraft,
   PROVIDER_PREFS_UPSTREAMS,
   type ProviderPrefs,
   summarizeProviderPrefs,
-  validateProviderPrefs,
 } from "@/lib/provider-prefs";
 
 const GENERIC_ERROR =
@@ -120,6 +114,15 @@ const ROW_HOVER_TINT = "group-hover/row:bg-[color-mix(in_srgb,var(--muted)_50%,v
 const SOFT_DISABLED =
   "aria-disabled:cursor-not-allowed aria-disabled:opacity-35 aria-disabled:hover:bg-transparent";
 
+// Card titles are real headings. `font-sans tracking-normal` undoes what the
+// base layer gives every h2 (display face, tighter tracking), so they look
+// exactly like the CardTitle they replace.
+const CARD_TITLE = "text-[20px] leading-snug font-semibold font-sans tracking-normal";
+// Focus mark of a table's scrolling area. Drawn inside the box: the card
+// clips its overflow, which would cut a ring drawn outside at both sides.
+const SCROLL_REGION =
+  "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
+
 type AliasGroup = { alias: string; role: string; rows: ModelAliasRow[] };
 type DialogMode =
   | { kind: "edit"; row: ModelAliasRow }
@@ -136,10 +139,10 @@ function fmtDate(iso: string | null): string {
     : d.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
 }
 
-function probeVariant(status: string | null): "default" | "secondary" | "destructive" | "outline" {
+function probeVariant(status: string | null): "ok" | "secondary" | "destructive" | "outline" {
   switch (status) {
     case "ok":
-      return "default";
+      return "ok";
     case "config":
       return "outline";
     case "failed":
@@ -148,6 +151,21 @@ function probeVariant(status: string | null): "default" | "secondary" | "destruc
     default:
       return "secondary";
   }
+}
+
+// What a probe status means, for the ones that are not self-explanatory.
+// `config`: gateway/internal/upstreams/probe.go — the probe got a 4xx, which
+// the breaker counts as a success.
+const PROBE_HELP: Partial<Record<string, string>> = {
+  config:
+    "A sonda recebeu 4xx (pedido de teste recusado pelo upstream). Não conta como falha: o breaker segue fechado e o upstream continua na cascata.",
+};
+
+/** Tooltip of the probe badge: what the status means, then the probe's own error. */
+function probeTitle(status: string | null, error: string | null): string | undefined {
+  const help = status === null ? undefined : PROBE_HELP[status];
+  if (!help) return error ?? undefined;
+  return error ? `${help} Detalhe: ${error}` : help;
 }
 
 function errorMessage(err: unknown): string {
@@ -270,14 +288,30 @@ export function ModelosControls({
     }
   }
 
-  function moveRow(group: AliasGroup, index: number, step: -1 | 1) {
+  function moveRow(alias: string, index: number, step: -1 | 1) {
     if (reorderingAlias !== null) return;
+    const group = groups.find((g) => g.alias === alias);
+    if (!group) return;
     const next = moveInOrder(group.rows, index, step);
     if (!next) return;
     const before = hasManualOrder(group.rows) ? group.rows.map((r) => r.upstream_name) : null;
     refocus.current = `${step < 0 ? "up" : "down"}:${group.alias}:${group.rows[index].upstream_name}`;
     void applyOrder(group.alias, next, before);
   }
+
+  // The rows are memoized, so the handlers they receive keep one identity for
+  // the life of the page. `moveRow` reads state of the current render, hence
+  // the ref that always points at the latest one.
+  const moveRowRef = useRef(moveRow);
+  useEffect(() => {
+    moveRowRef.current = moveRow;
+  });
+  const onMoveRow = useCallback(
+    (alias: string, index: number, step: -1 | 1) => moveRowRef.current(alias, index, step),
+    [],
+  );
+  const onEditRow = useCallback((row: ModelAliasRow) => setDialog({ kind: "edit", row }), []);
+  const onDeleteRow = useCallback((row: ModelAliasRow) => setDeleting(row), []);
 
   async function applyToggle(u: UpstreamRow, enabled: boolean) {
     setTogglingName(u.name);
@@ -344,7 +378,9 @@ export function ModelosControls({
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-4">
           <div className="flex max-w-[75ch] flex-col gap-1">
-            <CardTitle className="text-[20px] font-semibold">Aliases de modelo</CardTitle>
+            <h2 data-slot="card-title" className={CARD_TITLE}>
+              Aliases de modelo
+            </h2>
             <CardDescription>
               Cada alias tenta seus upstreams de cima para baixo. Vale a{" "}
               <strong>ordem padrão</strong> (tier do upstream) até uma linha ser movida; daí em
@@ -384,7 +420,15 @@ export function ModelosControls({
         </div>
 
         <CardContent ref={tableRef} className="p-0">
-          <Table>
+          <Table
+            aria-label="Aliases de modelo e upstreams, na ordem de tentativa"
+            containerProps={{
+              tabIndex: 0,
+              role: "region",
+              "aria-label": "Tabela de aliases — role na horizontal se não couber",
+              className: SCROLL_REGION,
+            }}
+          >
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="w-[1%] pl-4">Ordem</TableHead>
@@ -475,135 +519,21 @@ export function ModelosControls({
                     )}
                   </tr>
 
-                  {group.rows.map((r, i) => {
-                    const openRouter = PROVIDER_PREFS_UPSTREAMS.has(r.upstream_name);
-                    const off = disabledUpstreams.has(r.upstream_name);
-                    const fallback = r.fallback_models ?? [];
-                    const isLast = i === group.rows.length - 1;
-                    return (
-                      <TableRow
-                        key={r.upstream_name}
-                        data-testid="alias-row"
-                        className="group/row last:border-b-0"
-                      >
-                        <TableCell className="pl-4">
-                          <span className="flex items-center gap-0.5">
-                            <span
-                              className="w-7 tabular-nums text-muted-foreground"
-                              data-testid="alias-position"
-                            >
-                              {ordinal(i + 1)}
-                            </span>
-                            {isOwner && many && (
-                              <>
-                                <Button
-                                  type="button"
-                                  size="icon-sm"
-                                  variant="ghost"
-                                  data-control={`up:${group.alias}:${r.upstream_name}`}
-                                  aria-label={`Subir ${r.upstream_name} em ${group.alias}`}
-                                  aria-disabled={i === 0 || busy}
-                                  className={SOFT_DISABLED}
-                                  onClick={() => moveRow(group, i, -1)}
-                                >
-                                  <ArrowUp className="size-4" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="icon-sm"
-                                  variant="ghost"
-                                  data-control={`down:${group.alias}:${r.upstream_name}`}
-                                  aria-label={`Descer ${r.upstream_name} em ${group.alias}`}
-                                  aria-disabled={isLast || busy}
-                                  className={SOFT_DISABLED}
-                                  onClick={() => moveRow(group, i, 1)}
-                                >
-                                  <ArrowDown className="size-4" />
-                                </Button>
-                              </>
-                            )}
-                          </span>
-                        </TableCell>
-
-                        <TableCell className="font-mono text-[13px]">
-                          <span className={off ? "text-muted-foreground" : undefined}>
-                            {r.upstream_name}
-                          </span>
-                          {off && (
-                            <Badge variant="outline" className="ml-2 font-sans text-muted-foreground">
-                              desligado
-                            </Badge>
-                          )}
-                        </TableCell>
-
-                        {/* Ids never break mid-word; the fallback chain wraps between models. */}
-                        <TableCell className="whitespace-normal font-mono text-[13px]">
-                          <span className="block whitespace-nowrap">{r.target}</span>
-                          {fallback.length > 0 && (
-                            <span
-                              className="mt-1 flex items-start gap-1.5 text-[12px] text-muted-foreground"
-                              data-testid="alias-fallback"
-                            >
-                              <CornerDownRight aria-hidden className="mt-0.5 size-3 shrink-0" />
-                              <span className="flex flex-wrap gap-x-1.5">
-                                <span className="font-sans">fallback:</span>
-                                {fallback.map((m, k) => (
-                                  <span key={m} className="whitespace-nowrap">
-                                    {k > 0 && (
-                                      <>
-                                        <span aria-hidden>→ </span>
-                                        <span className="sr-only">depois </span>
-                                      </>
-                                    )}
-                                    {m}
-                                  </span>
-                                ))}
-                              </span>
-                            </span>
-                          )}
-                        </TableCell>
-
-                        <TableCell
-                          className={`min-w-[14rem] whitespace-normal text-[12px] text-muted-foreground ${isOwner ? "" : "pr-4"}`}
-                        >
-                          {!openRouter ? (
-                            <>
-                              <span aria-hidden>—</span>
-                              <span className="sr-only">não se aplica</span>
-                            </>
-                          ) : r.provider_prefs ? (
-                            summarizeProviderPrefs(r.provider_prefs)
-                          ) : (
-                            "pin global do env"
-                          )}
-                        </TableCell>
-
-                        {isOwner && (
-                          <TableCell className={`lg:sticky lg:right-0 bg-card pr-4 text-right ${ROW_HOVER_TINT}`}>
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              aria-label={`Editar ${r.alias} → ${r.upstream_name}`}
-                              onClick={() => setDialog({ kind: "edit", row: r })}
-                            >
-                              <Pencil className="size-4" />
-                            </Button>
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              aria-label={`Excluir ${r.alias} → ${r.upstream_name}`}
-                              className="text-muted-foreground hover:text-destructive"
-                              onClick={() => setDeleting(r)}
-                            >
-                              <Trash2 className="size-4" />
-                            </Button>
-                          </TableCell>
-                        )}
-                      </TableRow>
-                    );
-                  })}
+                  {group.rows.map((r, i) => (
+                    <AliasTableRow
+                      key={r.upstream_name}
+                      row={r}
+                      index={i}
+                      isLast={i === group.rows.length - 1}
+                      many={many}
+                      busy={busy}
+                      isOwner={isOwner}
+                      off={disabledUpstreams.has(r.upstream_name)}
+                      onMove={onMoveRow}
+                      onEdit={onEditRow}
+                      onDelete={onDeleteRow}
+                    />
+                  ))}
                 </tbody>
               );
             })}
@@ -614,20 +544,31 @@ export function ModelosControls({
       {/* (2) UPSTREAMS */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-[20px] font-semibold">Upstreams</CardTitle>
+          <h2 data-slot="card-title" className={CARD_TITLE}>
+            Upstreams
+          </h2>
           <CardDescription>
             Ligar/desligar recarrega o dispatcher na hora (NOTIFY). O gateway recusa
-            desligar o único upstream habilitado de um role.
+            desligar o único upstream habilitado de um role. Probe <code>config</code> = a
+            sonda recebeu 4xx; não é falha de saúde.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
-          <Table>
+          <Table
+            aria-label="Upstreams do gateway"
+            containerProps={{
+              tabIndex: 0,
+              role: "region",
+              "aria-label": "Tabela de upstreams — role na horizontal se não couber",
+              className: SCROLL_REGION,
+            }}
+          >
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4">Nome</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Tier</TableHead>
-                <TableHead>URL env</TableHead>
+                <TableHead className="w-[16rem]">URL env</TableHead>
                 <TableHead>Probe</TableHead>
                 <TableHead>Último probe</TableHead>
                 <TableHead className="pr-4">Habilitado</TableHead>
@@ -653,21 +594,32 @@ export function ModelosControls({
                       <span className="text-muted-foreground"> · prio {u.tier_priority}</span>
                     ) : null}
                   </TableCell>
-                  <TableCell className="font-mono text-[12px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1.5">
-                      {u.url_env}
+                  {/* The env var name is the longest text of the row: it is cut
+                      at the column's limit and kept whole in the tooltip. */}
+                  <TableCell className="max-w-[16rem] font-mono text-[12px] text-muted-foreground">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 truncate" title={u.url_env}>
+                        {u.url_env}
+                      </span>
                       {u.has_auth && (
                         <>
-                          <KeyRound aria-hidden className="size-3.5" />
+                          <KeyRound aria-hidden className="size-3.5 shrink-0" />
                           <span className="sr-only">(com chave de API)</span>
                         </>
                       )}
                     </span>
                   </TableCell>
                   <TableCell>
-                    <Badge variant={probeVariant(u.last_probe_status)} title={u.last_probe_error ?? undefined}>
+                    <Badge
+                      variant={probeVariant(u.last_probe_status)}
+                      title={probeTitle(u.last_probe_status, u.last_probe_error)}
+                    >
                       {u.last_probe_status ?? "—"}
                       {u.last_probe_ms !== null ? ` · ${u.last_probe_ms}ms` : ""}
+                      {/* A tooltip needs a mouse; this reaches a screen reader too. */}
+                      {u.last_probe_status !== null && PROBE_HELP[u.last_probe_status] && (
+                        <span className="sr-only"> — {PROBE_HELP[u.last_probe_status]}</span>
+                      )}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-[12px] text-muted-foreground">{fmtDate(u.last_probe_at)}</TableCell>
@@ -814,6 +766,161 @@ export function ModelosControls({
 }
 
 // ──────────────────────────────────────────────────────────────────────────
+// One row of an alias: its place in the attempt order, the upstream, the model
+// it sends and the provider routing. Memoized — the table has over a hundred
+// of these, and typing in the filter or opening a dialog changes none of them.
+// Every prop is a primitive, the row itself, or a handler that never changes.
+// ──────────────────────────────────────────────────────────────────────────
+
+const AliasTableRow = memo(function AliasTableRow({
+  row,
+  index,
+  isLast,
+  many,
+  busy,
+  isOwner,
+  off,
+  onMove,
+  onEdit,
+  onDelete,
+}: {
+  row: ModelAliasRow;
+  /** Position inside the alias, in attempt order (0 = tried first). */
+  index: number;
+  isLast: boolean;
+  /** The alias has more than one row, so the rows can be reordered. */
+  many: boolean;
+  /** A reorder is being written; the move buttons wait. */
+  busy: boolean;
+  isOwner: boolean;
+  /** The row's upstream is disabled. */
+  off: boolean;
+  onMove: (alias: string, index: number, step: -1 | 1) => void;
+  onEdit: (row: ModelAliasRow) => void;
+  onDelete: (row: ModelAliasRow) => void;
+}) {
+  const openRouter = PROVIDER_PREFS_UPSTREAMS.has(row.upstream_name);
+  const fallback = row.fallback_models ?? [];
+  return (
+    <TableRow data-testid="alias-row" className="group/row last:border-b-0">
+      <TableCell className="pl-4">
+        <span className="flex items-center gap-0.5">
+          <span className="w-7 tabular-nums text-muted-foreground" data-testid="alias-position">
+            {ordinal(index + 1)}
+          </span>
+          {isOwner && many && (
+            <>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                data-control={`up:${row.alias}:${row.upstream_name}`}
+                aria-label={`Subir ${row.upstream_name} em ${row.alias}`}
+                aria-disabled={index === 0 || busy}
+                className={SOFT_DISABLED}
+                onClick={() => onMove(row.alias, index, -1)}
+              >
+                <ArrowUp className="size-4" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                data-control={`down:${row.alias}:${row.upstream_name}`}
+                aria-label={`Descer ${row.upstream_name} em ${row.alias}`}
+                aria-disabled={isLast || busy}
+                className={SOFT_DISABLED}
+                onClick={() => onMove(row.alias, index, 1)}
+              >
+                <ArrowDown className="size-4" />
+              </Button>
+            </>
+          )}
+        </span>
+      </TableCell>
+
+      <TableCell className="font-mono text-[13px]">
+        <span className={off ? "text-muted-foreground" : undefined}>{row.upstream_name}</span>
+        {off && (
+          <Badge variant="outline" className="ml-2 font-sans text-muted-foreground">
+            desligado
+          </Badge>
+        )}
+      </TableCell>
+
+      {/* Ids never break mid-word; the fallback chain wraps between models. */}
+      <TableCell className="whitespace-normal font-mono text-[13px]">
+        <span className="block whitespace-nowrap">{row.target}</span>
+        {fallback.length > 0 && (
+          <span
+            className="mt-1 flex items-start gap-1.5 text-[12px] text-muted-foreground"
+            data-testid="alias-fallback"
+          >
+            <CornerDownRight aria-hidden className="mt-0.5 size-3 shrink-0" />
+            <span className="flex flex-wrap gap-x-1.5">
+              <span className="font-sans">fallback:</span>
+              {fallback.map((m, k) => (
+                <span key={m} className="whitespace-nowrap">
+                  {k > 0 && (
+                    <>
+                      <span aria-hidden>→ </span>
+                      <span className="sr-only">depois </span>
+                    </>
+                  )}
+                  {m}
+                </span>
+              ))}
+            </span>
+          </span>
+        )}
+      </TableCell>
+
+      <TableCell
+        className={`min-w-[14rem] whitespace-normal text-[12px] text-muted-foreground ${isOwner ? "" : "pr-4"}`}
+      >
+        {!openRouter ? (
+          <>
+            <span aria-hidden>—</span>
+            <span className="sr-only">não se aplica</span>
+          </>
+        ) : row.provider_prefs ? (
+          summarizeProviderPrefs(row.provider_prefs)
+        ) : (
+          "pin global do env"
+        )}
+      </TableCell>
+
+      {isOwner && (
+        <TableCell className={`lg:sticky lg:right-0 bg-card pr-4 text-right ${ROW_HOVER_TINT}`}>
+          {/* 32 px targets with a gap: edit and delete must not be hit by mistake. */}
+          <span className="inline-flex items-center gap-2">
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={`Editar ${row.alias} → ${row.upstream_name}`}
+              onClick={() => onEdit(row)}
+            >
+              <Pencil className="size-4" />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={`Excluir ${row.alias} → ${row.upstream_name}`}
+              className="text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(row)}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          </span>
+        </TableCell>
+      )}
+    </TableRow>
+  );
+});
+
+// ──────────────────────────────────────────────────────────────────────────
 // Alias row dialog — create a row (new alias, or one more upstream for an
 // existing alias) or edit one: target, OpenRouter fallback models and
 // provider prefs. The row's place in the attempt order is shown here and
@@ -863,6 +970,21 @@ function AliasDialog({
   const [prefs, setPrefs] = useState<ProviderPrefs>(row?.provider_prefs ?? {});
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  // Everything the form edits, as one comparable string. The first one is
+  // kept as it was when the dialog opened; a draft that differs from it has
+  // changes that closing would throw away.
+  const draft = JSON.stringify({ alias, upstreamName, target, fallback, prefsEnabled, prefs });
+  const [openedWith] = useState(draft);
+  const dirty = draft !== openedWith;
+
+  // Every way out that is not "Salvar" (X, Esc, click outside, Cancelar).
+  function requestClose() {
+    if (pending) return;
+    if (dirty) setConfirmDiscard(true);
+    else onClose();
+  }
 
   const cleanAlias = alias.trim();
   const cleanTarget = target.trim();
@@ -929,7 +1051,8 @@ function AliasDialog({
     let providerPrefs: ProviderPrefs | null = null;
     if (isOpenRouter && prefsEnabled) {
       try {
-        providerPrefs = validateProviderPrefs(prefs);
+        // No field set = no preferences: saved as null, same as switched off.
+        providerPrefs = normalizeProviderPrefsDraft(prefs);
       } catch (e) {
         setError((e as Error).message);
         return;
@@ -963,7 +1086,12 @@ function AliasDialog({
       : "Novo alias";
 
   return (
-    <Dialog open onOpenChange={(o) => !o && !pending && onClose()}>
+    <Dialog
+      open
+      onOpenChange={(o) => {
+        if (!o) requestClose();
+      }}
+    >
       <DialogContent className="flex max-h-[90vh] flex-col sm:max-w-[920px]">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -1073,7 +1201,18 @@ function AliasDialog({
                 </span>
                 <Switch checked={prefsEnabled} disabled={pending} onCheckedChange={setPrefsEnabled} />
               </label>
-              {prefsEnabled && <ProviderPrefsEditor value={prefs} onChange={setPrefs} disabled={pending} />}
+              {prefsEnabled && (
+                <ProviderPrefsEditor
+                  value={prefs}
+                  onChange={setPrefs}
+                  disabled={pending}
+                  // Nothing left to route by: same as switching the routing off.
+                  onClear={() => {
+                    setPrefs({});
+                    setPrefsEnabled(false);
+                  }}
+                />
+              )}
             </div>
           )}
         </div>
@@ -1085,7 +1224,7 @@ function AliasDialog({
         )}
 
         <DialogFooter>
-          <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
+          <Button type="button" variant="outline" disabled={pending} onClick={requestClose}>
             Cancelar
           </Button>
           <Button type="button" disabled={!canSave} onClick={() => void save()}>
@@ -1093,6 +1232,22 @@ function AliasDialog({
           </Button>
         </DialogFooter>
       </DialogContent>
+
+      {/* Opens on top of the form, which stays as it is underneath. */}
+      <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Descartar alterações?</AlertDialogTitle>
+            <AlertDialogDescription>As mudanças desta linha não foram salvas.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Continuar editando</AlertDialogCancel>
+            <AlertDialogAction variant="destructive-solid" onClick={() => onClose()}>
+              Descartar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }

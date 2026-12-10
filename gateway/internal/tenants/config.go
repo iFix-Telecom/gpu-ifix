@@ -54,6 +54,13 @@ type TenantConfig struct {
 	// por tenant (tenants.llm_effort). "" = sem override (NULL no banco).
 	LLMEffort string
 
+	// DailyCostAlertBRL (quick 261210-acd) — limite diário em R$ do custo
+	// externo em caixa do tenant (tenants.daily_cost_alert_brl) que dispara o
+	// alerta do gateway. 0 = sem alerta (NULL no banco). Valor, não ponteiro,
+	// porque a struct é lida sem lock do snapshot atômico. Só o laço de alerta
+	// (internal/costalert) lê este campo; nada dele fica no caminho de request.
+	DailyCostAlertBRL float64
+
 	// Phase 5 — fairness per-tenant hard caps (D-B1 / D-B2). Zero value
 	// means "no cap configured"; the shed middleware treats that as
 	// default-cap-for-role (see shed.middleware.defaultCapForRole).

@@ -149,12 +149,12 @@ export function OperacaoPodControls({
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>Cancelar</AlertDialogCancel>
             <AlertDialogAction
+              variant={target === "force-down" ? "destructive-solid" : "default"}
               disabled={pending}
               onClick={(e) => {
                 e.preventDefault();
                 void confirm();
               }}
-              className={target === "force-down" ? "bg-destructive text-destructive-foreground hover:bg-destructive/90" : undefined}
             >
               {pending ? "Enviando…" : target ? COPY[target].cta : ""}
             </AlertDialogAction>

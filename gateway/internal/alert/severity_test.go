@@ -331,3 +331,102 @@ func TestSeverityForLongContext(t *testing.T) {
 		t.Error("malformed: want error")
 	}
 }
+
+// quick 261210-acd: alerta de custo diário = warning, fingerprint por tenant + dia SP.
+func TestSeverityForCostAlert(t *testing.T) {
+	payload := mustJSON(t, redisx.CostAlertEvent{
+		TenantSlug: "acme", TenantID: "id-1", Day: "2026-12-10",
+		CostBRL: 52.3, LimitBRL: 50, TSUnix: 1,
+	})
+	sev, msg, err := severityFor(redisx.CostAlertEventsChannel, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sev != SeverityWarning || msg.Severity != SeverityWarning {
+		t.Errorf("severity: want warning, got %s/%s", sev, msg.Severity)
+	}
+	if msg.Fingerprint != "costdaily:acme:2026-12-10" {
+		t.Errorf("fingerprint: got %q", msg.Fingerprint)
+	}
+	if msg.Fingerprint != CostAlertFingerprint("acme", "2026-12-10") {
+		t.Errorf("fingerprint diverge de CostAlertFingerprint: %q", msg.Fingerprint)
+	}
+	if want := "Custo diário acima do limite: acme (R$ 52,30 de R$ 50,00)"; msg.Title != want {
+		t.Errorf("title: got %q, want %q", msg.Title, want)
+	}
+	for _, frag := range []string{
+		`"acme"`,     // slug entre aspas
+		"R$ 52,30",   // custo do dia
+		"R$ 50,00",   // limite
+		"10/12/2026", // dia em horário de São Paulo
+		"São Paulo",  // deixa claro o fuso do dia
+		"set-cost-alert --tenant acme --daily-brl", // comando para mudar o limite
+		"--clear",      // como desligar
+		"créditos",     // o que NÃO entra no custo
+		"dia seguinte", // quando vem o próximo alerta
+	} {
+		if !strings.Contains(msg.Body, frag) {
+			t.Errorf("body sem %q: %s", frag, msg.Body)
+		}
+	}
+	if _, _, err := severityFor(redisx.CostAlertEventsChannel, []byte("{")); err == nil {
+		t.Error("malformed: want error")
+	}
+}
+
+func TestSeverityForCostAlert_FallbackToTenantID(t *testing.T) {
+	payload := mustJSON(t, redisx.CostAlertEvent{TenantID: "tid-9", Day: "2026-12-10", CostBRL: 10, LimitBRL: 5})
+	_, msg, err := severityFor(redisx.CostAlertEventsChannel, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Fingerprint != "costdaily:tid-9:2026-12-10" || !strings.Contains(msg.Title, "tid-9") {
+		t.Errorf("fallback para TenantID falhou: fp=%q title=%q", msg.Fingerprint, msg.Title)
+	}
+}
+
+// O fingerprint NÃO inclui o valor do limite (D-P3): subir o limite depois do
+// alerta não gera um segundo alerta no mesmo dia.
+func TestCostAlertFingerprint_SemLimiteNoFingerprint(t *testing.T) {
+	a := mustJSON(t, redisx.CostAlertEvent{TenantSlug: "acme", Day: "2026-12-10", CostBRL: 52, LimitBRL: 50})
+	b := mustJSON(t, redisx.CostAlertEvent{TenantSlug: "acme", Day: "2026-12-10", CostBRL: 90, LimitBRL: 80})
+	_, ma, _ := severityFor(redisx.CostAlertEventsChannel, a)
+	_, mb, _ := severityFor(redisx.CostAlertEventsChannel, b)
+	if ma.Fingerprint != mb.Fingerprint {
+		t.Errorf("fingerprint depende do limite/custo: %q vs %q", ma.Fingerprint, mb.Fingerprint)
+	}
+	if CostAlertFingerprint("acme", "2026-12-11") == ma.Fingerprint {
+		t.Error("dia diferente deveria dar fingerprint diferente")
+	}
+	if CostAlertFingerprint("outro", "2026-12-10") == ma.Fingerprint {
+		t.Error("tenant diferente deveria dar fingerprint diferente")
+	}
+}
+
+func TestChannelsFor_WarningContinuaClickUpEBrevo(t *testing.T) {
+	got := channelsFor(SeverityWarning)
+	if len(got) != 2 || got[0] != "clickup" || got[1] != "brevo" {
+		t.Fatalf("channelsFor(warning) = %v, want [clickup brevo]", got)
+	}
+}
+
+func TestFormatBRL(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want string
+	}{
+		{0, "R$ 0,00"},
+		{50, "R$ 50,00"},
+		{52.3, "R$ 52,30"},
+		{1234.5, "R$ 1.234,50"},
+		{999.999, "R$ 1.000,00"},
+		{1234567.891, "R$ 1.234.567,89"},
+		{0.5, "R$ 0,50"},
+		{-12.5, "-R$ 12,50"},
+	}
+	for _, tc := range cases {
+		if got := formatBRL(tc.in); got != tc.want {
+			t.Errorf("formatBRL(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

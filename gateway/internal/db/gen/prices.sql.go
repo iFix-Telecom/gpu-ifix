@@ -154,3 +154,44 @@ func (q *Queries) ListAllPrices(ctx context.Context) ([]AiGatewayPrice, error) {
 	}
 	return items, nil
 }
+
+const listPricesAsOf = `-- name: ListPricesAsOf :many
+SELECT id, model, provider, unit, unit_cost_usd, valid_from, valid_to, notes, created_at
+FROM ai_gateway.prices
+WHERE valid_from <= $1::timestamptz
+  AND (valid_to IS NULL OR valid_to > $1::timestamptz)
+ORDER BY model, provider, unit
+`
+
+// Prices that were in force at instant $1 (valid_from <= $1 AND not yet
+// expired). Used by `gatewayctl billing reconcile` to rebuild the cache weights
+// of a PAST day with the prices of that day, not today's (quick 261210-rcd).
+func (q *Queries) ListPricesAsOf(ctx context.Context, asOf time.Time) ([]AiGatewayPrice, error) {
+	rows, err := q.db.Query(ctx, listPricesAsOf, asOf)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AiGatewayPrice
+	for rows.Next() {
+		var i AiGatewayPrice
+		if err := rows.Scan(
+			&i.ID,
+			&i.Model,
+			&i.Provider,
+			&i.Unit,
+			&i.UnitCostUsd,
+			&i.ValidFrom,
+			&i.ValidTo,
+			&i.Notes,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

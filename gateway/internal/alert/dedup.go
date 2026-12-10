@@ -50,6 +50,12 @@ const (
 	// tenant basta (card 17u65kmhj0r).
 	longCtxDedupTTL = 1 * time.Hour
 
+	// costAlertDedupTTL é a janela dos fingerprints de custo diário
+	// (costdaily:<tenant>:<dia SP>): 24 h do dia mais 2 h de folga para o fim do
+	// dia de São Paulo e para o laço que ainda publique perto da meia-noite.
+	// Quem renova a cada dia é o dia no fingerprint, não o TTL.
+	costAlertDedupTTL = 26 * time.Hour
+
 	// dedupOpTimeout caps the single SET NX Redis call. Matches the 2s
 	// redisOpTimeout convention used throughout redisx (shed.go) — the
 	// dedup gate must never block the alerter's consume loop for long on
@@ -81,11 +87,7 @@ func dedupShouldSend(ctx context.Context, rdb *redis.Client, sev Severity, finge
 	ctx, cancel := context.WithTimeout(ctx, dedupOpTimeout)
 	defer cancel()
 
-	ttl := dedupTTL
-	if strings.HasPrefix(fingerprint, LongContextFingerprintPrefix) {
-		ttl = longCtxDedupTTL
-	}
-	ok, err := rdb.SetNX(ctx, redisx.AlertDedupKey(fingerprint), "1", ttl).Result()
+	ok, err := rdb.SetNX(ctx, redisx.AlertDedupKey(fingerprint), "1", dedupTTLFor(fingerprint)).Result()
 	if err != nil {
 		// Redis is degraded — fall back to the severity-dependent default.
 		// critical fails OPEN (send anyway); warning/info fail CLOSED.
@@ -94,4 +96,17 @@ func dedupShouldSend(ctx context.Context, rdb *redis.Client, sev Severity, finge
 	// ok == true  → key was newly set, this is the first occurrence → send.
 	// ok == false → key already existed, duplicate within window → suppress.
 	return ok
+}
+
+// dedupTTLFor escolhe a janela de dedup pelo prefixo do fingerprint:
+// costdaily: 26 h, longctx: 1 h, demais 5 min.
+func dedupTTLFor(fingerprint string) time.Duration {
+	switch {
+	case strings.HasPrefix(fingerprint, CostAlertFingerprintPrefix):
+		return costAlertDedupTTL
+	case strings.HasPrefix(fingerprint, LongContextFingerprintPrefix):
+		return longCtxDedupTTL
+	default:
+		return dedupTTL
+	}
 }

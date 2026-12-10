@@ -111,6 +111,10 @@ type Querier interface {
 	// Used by gatewayctl upstreams update/enable/disable to verify the name
 	// exists before mutating.
 	GetUpstreamByName(ctx context.Context, name string) (GetUpstreamByNameRow, error)
+	// Contador de UM dia qualquer (tenant, data civil em America/Sao_Paulo). Usado
+	// pelo `gatewayctl billing reconcile` para comparar e corrigir dias passados
+	// (quick 261210-rcd). Sem linha => pgx.ErrNoRows (o chamador trata como zero).
+	GetUsageCountersForDay(ctx context.Context, arg GetUsageCountersForDayParams) (GetUsageCountersForDayRow, error)
 	// Monthly quota check: SUM rows for the calendar month containing today
 	// in America/Sao_Paulo.
 	GetUsageCountersMonth(ctx context.Context, tenantID uuid.UUID) (GetUsageCountersMonthRow, error)
@@ -241,6 +245,10 @@ type Querier interface {
 	// The resolver does NOT depend on this ORDER BY (it re-derives the priority
 	// map itself); it only keeps `gatewayctl model-alias list` in routing order.
 	ListModelAliases(ctx context.Context) ([]ListModelAliasesRow, error)
+	// Prices that were in force at instant $1 (valid_from <= $1 AND not yet
+	// expired). Used by `gatewayctl billing reconcile` to rebuild the cache weights
+	// of a PAST day with the prices of that day, not today's (quick 261210-rcd).
+	ListPricesAsOf(ctx context.Context, asOf time.Time) ([]AiGatewayPrice, error)
 	// Used by `gatewayctl primary lifecycles --since N --limit M` (Plan 06.6-09).
 	// Excludes the events JSONB column (callers fetch via id when needed) so the
 	// listing is compact for tabwriter rendering. Mirrors ListEmergencyLifecycles
@@ -285,8 +293,9 @@ type Querier interface {
 	//     RevokeAPIKeyReturningHash): m.priority é o valor antigo; o valor novo só
 	//     existe em upd (RETURNING), exposto como new_priority.
 	ReorderModelAlias(ctx context.Context, arg ReorderModelAliasParams) ([]ReorderModelAliasRow, error)
-	// Used by `gatewayctl billing reconcile --apply`: rewrites today's counter row
-	// from the SUM(billing_events). Idempotent; safe to call repeatedly.
+	// Used by `gatewayctl billing reconcile --apply`: rewrites the counter row of
+	// (tenant, date) from the SUM(billing_events). Absolute overwrite (not a delta),
+	// so it is idempotent and safe to call repeatedly, for today or any past day.
 	ResetUsageCountersForReconcile(ctx context.Context, arg ResetUsageCountersForReconcileParams) error
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) error
 	// Quick 260930-wpv: revoke + devolve o key_lookup_hash para invalidar o cache
@@ -343,6 +352,13 @@ type Querier interface {
 	// coberto por créditos (caixa real = 0); external_cash_brl = demais upstreams
 	// externos, pagos em caixa.
 	SumEconomyTokensRange(ctx context.Context, arg SumEconomyTokensRangeParams) (SumEconomyTokensRangeRow, error)
+	// quick 261210-acd: custo externo EM CAIXA por tenant numa janela, para o alerta
+	// de custo diário. Mesma definição de "caixa" de SumEconomyTokensRange (acima):
+	// exclui o Haiku pago com créditos (upstream anthropic-haiku) e o phantom do
+	// self-hosted (cost_local_phantom_brl nem é lido). Intervalo semiaberto
+	// [from_ts, to_ts). Tenant sem evento na janela não aparece (o chamador trata
+	// como 0). Usa o índice (tenant_id, ts DESC).
+	SumExternalCashByTenantRange(ctx context.Context, arg SumExternalCashByTenantRangeParams) ([]SumExternalCashByTenantRangeRow, error)
 	// GATEWAY-WIDE phantom series for GET /admin/economy (OBS-09). The deliberate
 	// omission of `WHERE tenant_id = $1` is the OBS-09 blocker fix: operations.go
 	// could not populate phantom_month_brl because no no-tenant-filter sum existed.
@@ -442,6 +458,11 @@ type Querier interface {
 	// offer_id, instance_id, and accepted dph price; appends an event to the JSONB
 	// timeline. event_json is a single object {ts, from_state, to_state, reason, payload}.
 	UpdatePrimaryLifecycleVastIDs(ctx context.Context, arg UpdatePrimaryLifecycleVastIDsParams) error
+	// quick 261210-acd: limite diário em R$ do custo externo em caixa que dispara o
+	// alerta do gateway (NULL limpa = sem alerta). A CHECK da coluna (0046) rejeita
+	// valor <= 0. Dispara o trigger tenants_update_notify (0046 inclui
+	// daily_cost_alert_brl no WHEN), então o tenants.Loader de cada réplica recarrega.
+	UpdateTenantDailyCostAlert(ctx context.Context, arg UpdateTenantDailyCostAlertParams) (int64, error)
 	// Phase 23 (HAIKU-05): override de effort/thinking do LLM por tenant (NULL limpa).
 	// A CHECK da coluna (0041) rejeita valores fora de off/low/medium/high/xhigh/max.
 	// Dispara o trigger tenants_update_notify (0041 inclui llm_effort no WHEN), então

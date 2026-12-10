@@ -216,9 +216,110 @@
   --radius-4xl: calc(var(--radius) + 16px);
 }
 
+/*
+ * Enter/exit motion for the ui/ components.
+ *
+ * components/ui writes its open/close motion as `data-open:animate-in
+ * data-open:fade-in-0 data-open:zoom-in-95`, `slide-in-from-top-2` … — the
+ * class names of a plugin this project does not install. Left undefined they
+ * compile to nothing: every dialog, menu and tooltip popped in and out.
+ * Only the classes the components actually use are defined here;
+ * src/app/globals-css.test.ts fails when a component starts using one that
+ * has no rule.
+ *
+ * `animate-in` / `animate-out` run one keyframe each; the other classes only
+ * set where the motion starts (enter) or ends (exit). Duration and easing come
+ * from the element's own `duration-*` / `ease-*` utilities, which Tailwind
+ * stores in --tw-duration / --tw-ease.
+ *
+ * The keyframes animate `transform`, not `translate`: the dialogs are centered
+ * with the `translate` property, which keeps applying underneath.
+ */
+@keyframes ui-enter {
+  from {
+    opacity: var(--tw-enter-opacity, 1);
+    transform: translate3d(var(--tw-enter-translate-x, 0), var(--tw-enter-translate-y, 0), 0)
+      scale(var(--tw-enter-scale, 1));
+  }
+}
+@keyframes ui-exit {
+  to {
+    opacity: var(--tw-exit-opacity, 1);
+    transform: translate3d(var(--tw-exit-translate-x, 0), var(--tw-exit-translate-y, 0), 0)
+      scale(var(--tw-exit-scale, 1));
+  }
+}
+
+/*
+ * No fill mode on enter: once it ends nothing of the animation stays on the
+ * element (a filling transform animation keeps acting like `will-change:
+ * transform`, which turns the element into the containing block of any fixed
+ * descendant). Exit holds its last frame until Radix unmounts the element.
+ */
+@utility animate-in {
+  animation: ui-enter var(--tw-duration, 150ms) var(--tw-ease, ease-out);
+}
+@utility animate-out {
+  animation: ui-exit var(--tw-duration, 150ms) var(--tw-ease, ease-out) forwards;
+}
+@utility fade-in-0 {
+  --tw-enter-opacity: 0;
+}
+@utility fade-out-0 {
+  --tw-exit-opacity: 0;
+}
+@utility zoom-in-95 {
+  --tw-enter-scale: 0.95;
+}
+@utility zoom-out-95 {
+  --tw-exit-scale: 0.95;
+}
+/* "in-from-top" starts above the resting place; "out-to-top" leaves upwards. */
+@utility slide-in-from-top-* {
+  --tw-enter-translate-y: calc(var(--spacing) * --value(integer) * -1);
+}
+@utility slide-in-from-bottom-* {
+  --tw-enter-translate-y: calc(var(--spacing) * --value(integer));
+}
+@utility slide-in-from-left-* {
+  --tw-enter-translate-x: calc(var(--spacing) * --value(integer) * -1);
+}
+@utility slide-in-from-right-* {
+  --tw-enter-translate-x: calc(var(--spacing) * --value(integer));
+}
+@utility slide-out-to-top-* {
+  --tw-exit-translate-y: calc(var(--spacing) * --value(integer) * -1);
+}
+@utility slide-out-to-bottom-* {
+  --tw-exit-translate-y: calc(var(--spacing) * --value(integer));
+}
+@utility slide-out-to-left-* {
+  --tw-exit-translate-x: calc(var(--spacing) * --value(integer) * -1);
+}
+@utility slide-out-to-right-* {
+  --tw-exit-translate-x: calc(var(--spacing) * --value(integer));
+}
+
+/*
+ * Reduced motion: no enter/exit animation at all. The selector matches the
+ * class attribute by substring because these classes are always written with
+ * a variant prefix (`data-open:animate-in`), so `.animate-in` never matches.
+ * The rule sits outside every cascade layer, so it wins over the utilities.
+ */
+@media (prefers-reduced-motion: reduce) {
+  [class*="animate-in"],
+  [class*="animate-out"] {
+    animation: none;
+  }
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+  /* Dark-only app: native scrollbars, form controls and the page canvas follow. */
+  html {
+    color-scheme: dark;
   }
   body {
     @apply bg-background text-foreground font-sans;
