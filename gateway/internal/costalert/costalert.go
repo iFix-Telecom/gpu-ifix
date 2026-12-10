@@ -74,6 +74,14 @@ type CashQuerier interface {
 	SumExternalCashByTenantRange(ctx context.Context, arg gen.SumExternalCashByTenantRangeParams) ([]gen.SumExternalCashByTenantRangeRow, error)
 }
 
+// Asserções de compilação: os tipos que o main.go entrega ao NewChecker
+// (*tenants.Loader, gen.New(pool) e o RedisNotifier) satisfazem as interfaces.
+var (
+	_ TenantSource = (*tenants.Loader)(nil)
+	_ CashQuerier  = (*gen.Queries)(nil)
+	_ Notifier     = (*RedisNotifier)(nil)
+)
+
 // Notifier fala com o Redis: Alerted diz se o alerta do fingerprint já foi
 // reivindicado pelo alertador (só leitura) e Publish manda o evento.
 type Notifier interface {
