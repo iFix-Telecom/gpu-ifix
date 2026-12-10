@@ -154,3 +154,19 @@ WHERE tenant_id = sqlc.arg(tenant_id)
   AND ts <  sqlc.arg(to_ts)
 GROUP BY 1, 2, 3, 4
 ORDER BY 1, 2, 3, 4;
+
+-- name: SumExternalCashByTenantRange :many
+-- quick 261210-acd: custo externo EM CAIXA por tenant numa janela, para o alerta
+-- de custo diário. Mesma definição de "caixa" de SumEconomyTokensRange (acima):
+-- exclui o Haiku pago com créditos (upstream anthropic-haiku) e o phantom do
+-- self-hosted (cost_local_phantom_brl nem é lido). Intervalo semiaberto
+-- [from_ts, to_ts). Tenant sem evento na janela não aparece (o chamador trata
+-- como 0). Usa o índice (tenant_id, ts DESC).
+SELECT
+    tenant_id,
+    COALESCE(SUM(cost_external_brl) FILTER (WHERE upstream <> 'anthropic-haiku'), 0)::numeric(20,6) AS external_cash_brl
+FROM ai_gateway.billing_events
+WHERE tenant_id = ANY(sqlc.arg(tenant_ids)::uuid[])
+  AND ts >= sqlc.arg(from_ts)::timestamptz
+  AND ts <  sqlc.arg(to_ts)::timestamptz
+GROUP BY tenant_id;

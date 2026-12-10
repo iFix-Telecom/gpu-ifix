@@ -36,38 +36,39 @@ SELECT id, slug, name, data_class, status, mode,
        daily_quota_embeds, monthly_quota_embeds,
        rps_limit, rpm_limit,
        local_inflight_max_llm, local_inflight_max_stt, local_inflight_max_embed,
-       priority_tier, provider_prefs, llm_effort,
+       priority_tier, provider_prefs, llm_effort, daily_cost_alert_brl,
        created_at, updated_at
 FROM ai_gateway.tenants
 WHERE id = $1
 `
 
 type GetTenantConfigRow struct {
-	ID                       uuid.UUID   `json:"id"`
-	Slug                     string      `json:"slug"`
-	Name                     string      `json:"name"`
-	DataClass                interface{} `json:"data_class"`
-	Status                   string      `json:"status"`
-	Mode                     string      `json:"mode"`
-	PeakWindowStart          pgtype.Time `json:"peak_window_start"`
-	PeakWindowEnd            pgtype.Time `json:"peak_window_end"`
-	ScheduleTimezone         string      `json:"schedule_timezone"`
-	DailyQuotaTokens         int64       `json:"daily_quota_tokens"`
-	MonthlyQuotaTokens       int64       `json:"monthly_quota_tokens"`
-	DailyQuotaAudioMinutes   int32       `json:"daily_quota_audio_minutes"`
-	MonthlyQuotaAudioMinutes int32       `json:"monthly_quota_audio_minutes"`
-	DailyQuotaEmbeds         int32       `json:"daily_quota_embeds"`
-	MonthlyQuotaEmbeds       int32       `json:"monthly_quota_embeds"`
-	RpsLimit                 int32       `json:"rps_limit"`
-	RpmLimit                 int32       `json:"rpm_limit"`
-	LocalInflightMaxLlm      int32       `json:"local_inflight_max_llm"`
-	LocalInflightMaxStt      int32       `json:"local_inflight_max_stt"`
-	LocalInflightMaxEmbed    int32       `json:"local_inflight_max_embed"`
-	PriorityTier             string      `json:"priority_tier"`
-	ProviderPrefs            []byte      `json:"provider_prefs"`
-	LlmEffort                pgtype.Text `json:"llm_effort"`
-	CreatedAt                time.Time   `json:"created_at"`
-	UpdatedAt                time.Time   `json:"updated_at"`
+	ID                       uuid.UUID      `json:"id"`
+	Slug                     string         `json:"slug"`
+	Name                     string         `json:"name"`
+	DataClass                interface{}    `json:"data_class"`
+	Status                   string         `json:"status"`
+	Mode                     string         `json:"mode"`
+	PeakWindowStart          pgtype.Time    `json:"peak_window_start"`
+	PeakWindowEnd            pgtype.Time    `json:"peak_window_end"`
+	ScheduleTimezone         string         `json:"schedule_timezone"`
+	DailyQuotaTokens         int64          `json:"daily_quota_tokens"`
+	MonthlyQuotaTokens       int64          `json:"monthly_quota_tokens"`
+	DailyQuotaAudioMinutes   int32          `json:"daily_quota_audio_minutes"`
+	MonthlyQuotaAudioMinutes int32          `json:"monthly_quota_audio_minutes"`
+	DailyQuotaEmbeds         int32          `json:"daily_quota_embeds"`
+	MonthlyQuotaEmbeds       int32          `json:"monthly_quota_embeds"`
+	RpsLimit                 int32          `json:"rps_limit"`
+	RpmLimit                 int32          `json:"rpm_limit"`
+	LocalInflightMaxLlm      int32          `json:"local_inflight_max_llm"`
+	LocalInflightMaxStt      int32          `json:"local_inflight_max_stt"`
+	LocalInflightMaxEmbed    int32          `json:"local_inflight_max_embed"`
+	PriorityTier             string         `json:"priority_tier"`
+	ProviderPrefs            []byte         `json:"provider_prefs"`
+	LlmEffort                pgtype.Text    `json:"llm_effort"`
+	DailyCostAlertBrl        pgtype.Numeric `json:"daily_cost_alert_brl"`
+	CreatedAt                time.Time      `json:"created_at"`
+	UpdatedAt                time.Time      `json:"updated_at"`
 }
 
 // Hot-path: single PK lookup of full tenant config including Phase 4 + Phase 5 columns.
@@ -98,6 +99,7 @@ func (q *Queries) GetTenantConfig(ctx context.Context, id uuid.UUID) (GetTenantC
 		&i.PriorityTier,
 		&i.ProviderPrefs,
 		&i.LlmEffort,
+		&i.DailyCostAlertBrl,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -112,36 +114,37 @@ SELECT id, slug, name, data_class, status, mode,
        daily_quota_embeds, monthly_quota_embeds,
        rps_limit, rpm_limit,
        local_inflight_max_llm, local_inflight_max_stt, local_inflight_max_embed,
-       priority_tier, provider_prefs, llm_effort
+       priority_tier, provider_prefs, llm_effort, daily_cost_alert_brl
 FROM ai_gateway.tenants
 WHERE status = 'active'
 ORDER BY slug
 `
 
 type ListTenantsForLoaderRow struct {
-	ID                       uuid.UUID   `json:"id"`
-	Slug                     string      `json:"slug"`
-	Name                     string      `json:"name"`
-	DataClass                interface{} `json:"data_class"`
-	Status                   string      `json:"status"`
-	Mode                     string      `json:"mode"`
-	PeakWindowStart          pgtype.Time `json:"peak_window_start"`
-	PeakWindowEnd            pgtype.Time `json:"peak_window_end"`
-	ScheduleTimezone         string      `json:"schedule_timezone"`
-	DailyQuotaTokens         int64       `json:"daily_quota_tokens"`
-	MonthlyQuotaTokens       int64       `json:"monthly_quota_tokens"`
-	DailyQuotaAudioMinutes   int32       `json:"daily_quota_audio_minutes"`
-	MonthlyQuotaAudioMinutes int32       `json:"monthly_quota_audio_minutes"`
-	DailyQuotaEmbeds         int32       `json:"daily_quota_embeds"`
-	MonthlyQuotaEmbeds       int32       `json:"monthly_quota_embeds"`
-	RpsLimit                 int32       `json:"rps_limit"`
-	RpmLimit                 int32       `json:"rpm_limit"`
-	LocalInflightMaxLlm      int32       `json:"local_inflight_max_llm"`
-	LocalInflightMaxStt      int32       `json:"local_inflight_max_stt"`
-	LocalInflightMaxEmbed    int32       `json:"local_inflight_max_embed"`
-	PriorityTier             string      `json:"priority_tier"`
-	ProviderPrefs            []byte      `json:"provider_prefs"`
-	LlmEffort                pgtype.Text `json:"llm_effort"`
+	ID                       uuid.UUID      `json:"id"`
+	Slug                     string         `json:"slug"`
+	Name                     string         `json:"name"`
+	DataClass                interface{}    `json:"data_class"`
+	Status                   string         `json:"status"`
+	Mode                     string         `json:"mode"`
+	PeakWindowStart          pgtype.Time    `json:"peak_window_start"`
+	PeakWindowEnd            pgtype.Time    `json:"peak_window_end"`
+	ScheduleTimezone         string         `json:"schedule_timezone"`
+	DailyQuotaTokens         int64          `json:"daily_quota_tokens"`
+	MonthlyQuotaTokens       int64          `json:"monthly_quota_tokens"`
+	DailyQuotaAudioMinutes   int32          `json:"daily_quota_audio_minutes"`
+	MonthlyQuotaAudioMinutes int32          `json:"monthly_quota_audio_minutes"`
+	DailyQuotaEmbeds         int32          `json:"daily_quota_embeds"`
+	MonthlyQuotaEmbeds       int32          `json:"monthly_quota_embeds"`
+	RpsLimit                 int32          `json:"rps_limit"`
+	RpmLimit                 int32          `json:"rpm_limit"`
+	LocalInflightMaxLlm      int32          `json:"local_inflight_max_llm"`
+	LocalInflightMaxStt      int32          `json:"local_inflight_max_stt"`
+	LocalInflightMaxEmbed    int32          `json:"local_inflight_max_embed"`
+	PriorityTier             string         `json:"priority_tier"`
+	ProviderPrefs            []byte         `json:"provider_prefs"`
+	LlmEffort                pgtype.Text    `json:"llm_effort"`
+	DailyCostAlertBrl        pgtype.Numeric `json:"daily_cost_alert_brl"`
 }
 
 // Bulk load at boot + on NOTIFY tenants_changed. Same columns as GetTenantConfig.
@@ -178,6 +181,7 @@ func (q *Queries) ListTenantsForLoader(ctx context.Context) ([]ListTenantsForLoa
 			&i.PriorityTier,
 			&i.ProviderPrefs,
 			&i.LlmEffort,
+			&i.DailyCostAlertBrl,
 		); err != nil {
 			return nil, err
 		}
@@ -187,6 +191,30 @@ func (q *Queries) ListTenantsForLoader(ctx context.Context) ([]ListTenantsForLoa
 		return nil, err
 	}
 	return items, nil
+}
+
+const updateTenantDailyCostAlert = `-- name: UpdateTenantDailyCostAlert :execrows
+UPDATE ai_gateway.tenants
+SET daily_cost_alert_brl = $1,
+    updated_at = now()
+WHERE slug = $2
+`
+
+type UpdateTenantDailyCostAlertParams struct {
+	DailyCostAlertBrl pgtype.Numeric `json:"daily_cost_alert_brl"`
+	Slug              string         `json:"slug"`
+}
+
+// quick 261210-acd: limite diário em R$ do custo externo em caixa que dispara o
+// alerta do gateway (NULL limpa = sem alerta). A CHECK da coluna (0046) rejeita
+// valor <= 0. Dispara o trigger tenants_update_notify (0046 inclui
+// daily_cost_alert_brl no WHEN), então o tenants.Loader de cada réplica recarrega.
+func (q *Queries) UpdateTenantDailyCostAlert(ctx context.Context, arg UpdateTenantDailyCostAlertParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateTenantDailyCostAlert, arg.DailyCostAlertBrl, arg.Slug)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateTenantLLMEffort = `-- name: UpdateTenantLLMEffort :execrows

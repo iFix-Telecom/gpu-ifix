@@ -12,6 +12,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/ifixtelecom/gpu-ifix/gateway/internal/redisx"
 )
 
 // newDedupTestRedis returns a redis client wired to a fresh miniredis
@@ -118,5 +120,63 @@ func TestDedupShouldSend_LongContextOneHour(t *testing.T) {
 	mr.FastForward(31 * time.Minute)
 	if !dedupShouldSend(ctx, rdb, SeverityWarning, fp) {
 		t.Error("after 61 min: want send again")
+	}
+}
+
+// quick 261210-acd: a escolha do TTL por prefixo do fingerprint.
+func TestDedupTTLFor(t *testing.T) {
+	cases := []struct {
+		fp   string
+		want time.Duration
+	}{
+		{"costdaily:acme:2026-12-10", 26 * time.Hour},
+		{"longctx:acme:anthropic-haiku", 1 * time.Hour},
+		{"breaker:local-llm:open", 5 * time.Minute},
+		{"", 5 * time.Minute},
+		{"xcostdaily:acme:2026-12-10", 5 * time.Minute}, // só prefixo conta
+	}
+	for _, tc := range cases {
+		if got := dedupTTLFor(tc.fp); got != tc.want {
+			t.Errorf("dedupTTLFor(%q) = %v, want %v", tc.fp, got, tc.want)
+		}
+	}
+}
+
+// A chave do alerta de custo diário vive 26 h no Redis (TTL real lido do
+// miniredis, não só a constante) e segura repetições durante esse tempo.
+func TestDedupShouldSend_CostDaily26h(t *testing.T) {
+	rdb, mr := newDedupTestRedis(t)
+	ctx := context.Background()
+	const fp = "costdaily:acme:2026-12-10"
+	if !dedupShouldSend(ctx, rdb, SeverityWarning, fp) {
+		t.Fatal("first: want send")
+	}
+	if ttl := mr.TTL(redisx.AlertDedupKey(fp)); ttl != 26*time.Hour {
+		t.Fatalf("TTL da chave = %v, want 26h", ttl)
+	}
+	mr.FastForward(25 * time.Hour)
+	if dedupShouldSend(ctx, rdb, SeverityWarning, fp) {
+		t.Error("after 25 h: want suppressed")
+	}
+	mr.FastForward(2 * time.Hour)
+	if !dedupShouldSend(ctx, rdb, SeverityWarning, fp) {
+		t.Error("after 27 h: want send again")
+	}
+}
+
+// Regressão: os outros prefixos mantêm o TTL de antes.
+func TestDedupShouldSend_TTLsAnterioresInalterados(t *testing.T) {
+	rdb, mr := newDedupTestRedis(t)
+	ctx := context.Background()
+	for fp, want := range map[string]time.Duration{
+		"longctx:acme:anthropic-haiku": 1 * time.Hour,
+		"breaker:local-llm:open":       5 * time.Minute,
+	} {
+		if !dedupShouldSend(ctx, rdb, SeverityWarning, fp) {
+			t.Fatalf("%s: first call want send", fp)
+		}
+		if ttl := mr.TTL(redisx.AlertDedupKey(fp)); ttl != want {
+			t.Errorf("%s: TTL = %v, want %v", fp, ttl, want)
+		}
 	}
 }

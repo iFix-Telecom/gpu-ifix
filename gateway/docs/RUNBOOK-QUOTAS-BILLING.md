@@ -63,6 +63,7 @@ Request ────▶ auth ────▶ idempotency ────▶ rate-li
 | Cost numbers wrong in `/admin/usage`             | Seed price drift OR `fx_rates` stale                              | `gatewayctl prices list` + `prices set-fx` to correct    |
 | `billing_events` growing but `usage_counters` stale | Flusher channel back-pressure OR DB contention                  | Check `gateway_billing_flush_failures_total`; run reconcile |
 | `Unauthorized` on `/admin/usage`                 | Missing/revoked `X-Admin-Key`                                     | Rotate via `gatewayctl admin-key create`                  |
+| Alerta "Custo diário acima do limite: <tenant>"   | Custo externo em caixa do tenant passou de `daily_cost_alert_brl` no dia SP | Ver "Alerta de custo diário por tenant" abaixo; mudar o limite com `gatewayctl tenant set-cost-alert` |
 | Gateway boots then exits immediately             | Sensitive+peak invariant breach OR tzdata missing                 | Check logs for `tenants: sensitive+peak invariant breach` or `failed to load time.Location` |
 
 ---
@@ -143,6 +144,23 @@ docker exec ai-gateway-dev /gatewayctl prices set-fx --usd-brl 5.12
 Takes effect in `<1s` via `NOTIFY prices_changed` / `NOTIFY fx_changed`. Old rows get `valid_to=now()`; new rows get `valid_from=now()` — history is append-only.
 
 **Seed-source authority:** The initial seed values (migration 0015) came from `.planning/phases/04-multi-tenant-quotas-billing-schedule-routing/04-WAVE0-GATES.md` which used RESEARCH placeholder values ($0.195/1M input, $1.56/1M output for qwen3.5-27b; $0.006/min for whisper-1; 5.10 BRL/USD). **These should be revalidated against live dashboards AT LEAST weekly** or when OpenRouter/OpenAI notifies a change. Run reconcile (below) to detect drift between seeded prices and observed external invoices.
+
+### Alerta de custo diário por tenant
+
+Quando o custo de um tenant no dia (America/Sao_Paulo) passa do limite configurado, o gateway manda **um** alerta (tier warning: ClickUp + e-mail) com o slug, o custo do dia, o limite, o dia e o comando para mudar o limite. Quick 261210-acd.
+
+- **O que conta como custo:** o custo externo **em caixa** (`billing_events.cost_external_brl`), sem o Haiku pago com créditos (`upstream = anthropic-haiku`) e sem o phantom do self-hosted. O valor já é BRL; não há conversão de câmbio. Comparação estrita: custo igual ao limite **não** alerta.
+- **Configurar / desligar** (o limite é por tenant; sem limite = sem alerta):
+
+```bash
+docker exec ai-gateway-prod /gatewayctl tenant set-cost-alert --tenant <slug> --daily-brl 50.00
+docker exec ai-gateway-prod /gatewayctl tenant set-cost-alert --tenant <slug> --clear
+```
+
+  Aceita decimal positivo com ponto e até 2 casas (máximo 99999999.99). Vale em segundos, sem reiniciar o gateway (`NOTIFY tenants_changed`, o trigger tem `daily_cost_alert_brl` no `WHEN` desde a migration 0046). A migration **não** grava limite nenhum: o valor é sempre aplicado por este comando depois do deploy.
+- **No máximo 1 alerta por tenant por dia SP.** A chave de dedup é `gw:alert:dedup:costdaily:<slug>:<AAAA-MM-DD>` (TTL 26 h). Subir o limite **depois** do alerta no mesmo dia não gera um segundo alerta nesse dia (o fingerprint não inclui o valor do limite); o dia seguinte começa limpo.
+- **Religar o alerta do dia** (ex.: depois de um teste, ou para reenviar): apagar a chave no Redis, `DEL gw:alert:dedup:costdaily:<slug>:<AAAA-MM-DD>`. O laço (60 s por réplica) republica no tick seguinte se o custo ainda estiver acima do limite.
+- **Canais em produção hoje:** só o e-mail (Brevo) está habilitado; ClickUp e Chatwoot estão sem token no stack (HIPÓTESE até ler o env do stack 38). O alerta chega por e-mail e o canal ausente é pulado sem erro. Se o relay de e-mail falhar por tempo longo, o alerta do dia se perde (a dedup reivindica a chave antes do envio); acompanhar `gateway_alert_sends_total{channel="brevo",result="err"}`.
 
 ### Run billing reconcile
 

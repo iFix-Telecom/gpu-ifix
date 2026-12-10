@@ -29,6 +29,10 @@ package alert
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/redisx"
 )
@@ -64,6 +68,8 @@ func severityFor(channel string, payload []byte) (Severity, Message, error) {
 		return severityForPrimary(payload)
 	case redisx.LongContextEventsChannel:
 		return severityForLongContext(payload)
+	case redisx.CostAlertEventsChannel:
+		return severityForCostAlert(payload)
 	default:
 		return "", Message{}, fmt.Errorf("alert: unknown event channel %q", channel)
 	}
@@ -115,6 +121,82 @@ func severityForLongContext(payload []byte) (Severity, Message, error) {
 		Body:        body,
 		Fingerprint: fmt.Sprintf("%s%s:%s", LongContextFingerprintPrefix, tenant, ev.Upstream),
 	}, nil
+}
+
+// CostAlertFingerprintPrefix marca os fingerprints de custo diário; o dedup usa
+// janela de 26 h para eles (dedup.go).
+const CostAlertFingerprintPrefix = "costdaily:"
+
+// costAlertCostLabel descreve, no texto do alerta, o que o custo do dia conta.
+const costAlertCostLabel = "custo externo pago em caixa no dia, sem o Haiku pago com créditos " +
+	"e sem a economia do self-hosted"
+
+// CostAlertFingerprint é a fonte única do fingerprint do alerta de custo diário:
+// um por tenant e dia de São Paulo (day = YYYY-MM-DD). NÃO inclui o valor do
+// limite: subir o limite depois do alerta não gera um segundo alerta no mesmo dia.
+func CostAlertFingerprint(tenant, day string) string {
+	return CostAlertFingerprintPrefix + tenant + ":" + day
+}
+
+// severityForCostAlert classifica um gw:costalert:events: sempre warning
+// (ClickUp + Brevo). Em produção hoje só o canal de e-mail está ligado, então o
+// corpo é uma mensagem completa por si.
+func severityForCostAlert(payload []byte) (Severity, Message, error) {
+	var ev redisx.CostAlertEvent
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return "", Message{}, fmt.Errorf("alert: malformed costalert event: %w", err)
+	}
+	tenant := ev.TenantSlug
+	if tenant == "" {
+		tenant = ev.TenantID
+	}
+	cost, limit := formatBRL(ev.CostBRL), formatBRL(ev.LimitBRL)
+	title := fmt.Sprintf("Custo diário acima do limite: %s (%s de %s)", tenant, cost, limit)
+	body := fmt.Sprintf("O tenant %q gastou %s em %s (dia em horário de São Paulo), acima do limite diário de %s. "+
+		"O custo conta o %s. "+
+		"Para mudar o limite: gatewayctl tenant set-cost-alert --tenant %s --daily-brl <valor>; "+
+		"para desligar o alerta deste tenant: gatewayctl tenant set-cost-alert --tenant %s --clear. "+
+		"Um novo alerta deste tenant só vem no dia seguinte.",
+		tenant, cost, formatCostAlertDay(ev.Day), limit, costAlertCostLabel, tenant, tenant)
+	return SeverityWarning, Message{
+		Severity:    SeverityWarning,
+		Title:       title,
+		Body:        body,
+		Fingerprint: CostAlertFingerprint(tenant, ev.Day),
+	}, nil
+}
+
+// formatCostAlertDay mostra o dia YYYY-MM-DD como DD/MM/AAAA; qualquer outro
+// formato volta como veio.
+func formatCostAlertDay(day string) string {
+	t, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return day
+	}
+	return t.Format("02/01/2006")
+}
+
+// formatBRL formata v em reais no padrão brasileiro: "R$ 1.234,50". Sem
+// golang.org/x/text de propósito (nenhuma dependência nova). Valor negativo vira
+// "-R$ 12,50"; NaN e infinito (que o JSON nem carrega) viram "R$ ?".
+func formatBRL(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "R$ ?"
+	}
+	sign := ""
+	if v < 0 {
+		sign, v = "-", -v
+	}
+	s := strconv.FormatFloat(v, 'f', 2, 64)
+	intPart, frac, _ := strings.Cut(s, ".")
+	var b strings.Builder
+	for i, r := range intPart {
+		if i > 0 && (len(intPart)-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteRune(r)
+	}
+	return sign + "R$ " + b.String() + "," + frac
 }
 
 func severityForPrimary(payload []byte) (Severity, Message, error) {

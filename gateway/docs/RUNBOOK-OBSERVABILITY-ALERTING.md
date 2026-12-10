@@ -82,6 +82,7 @@ tier + a channel-agnostic `Message`:
 | ------------ | ------------------------------------- | ---------------------------------------------------------------- |
 | **critical** | Chatwoot (WhatsApp) + ClickUp + Brevo | `local-llm` breaker → OPEN; FSM → `FAILED_OVER` / `EMERGENCY_*`   |
 | **warning**  | ClickUp + Brevo (no WhatsApp)         | a fallback upstream (openrouter/openai) breaker trip; shed ARMED  |
+| **warning** (custo diário) | ClickUp + Brevo (no WhatsApp) | custo externo em caixa de um tenant acima do limite diário (`gw:costalert:events`, quick 261210-acd) |
 | **info**     | none — dashboard banner / log only    | recovery transitions, informational FSM moves                    |
 
 `local-llm` is `primaryLLMUpstream` — a breaker/shed event for it is
@@ -122,6 +123,11 @@ alerter does a Redis `SET NX EX 300` on `gw:alert:dedup:<fingerprint>`
 
 - **First** occurrence in the 5-minute window → key is set → fan out.
 - **Repeat** fingerprint inside the window → key already exists → suppressed.
+
+A janela depende do prefixo do fingerprint (`dedupTTLFor` em `dedup.go`):
+5 min por padrão, 1 h para `longctx:` (prompt acima de 100k tokens) e **26 h
+para `costdaily:<tenant>:<dia SP>`** (alerta de custo diário: no máximo um por
+tenant por dia de São Paulo, sobrevive a restart e a mais de uma réplica).
 
 So a warning event repeating ten times in five minutes produces
 **exactly one** notification per channel. Fail-open for critical (a Redis

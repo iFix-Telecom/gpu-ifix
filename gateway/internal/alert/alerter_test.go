@@ -477,3 +477,111 @@ func TestAlerter_ReconcileBootBenignStateNoAlert(t *testing.T) {
 			chatwoot.callCount(), clickup.callCount(), brevo.callCount())
 	}
 }
+
+// quick 261210-acd — alerta de custo diário ponta a ponta.
+
+// waitSubscribed espera o alertador registrar a assinatura do canal no
+// miniredis (determinístico, sem sleep): é a trava contra esquecer o canal
+// novo na lista do Subscribe (histórico do PrimaryEventsChannel).
+func waitSubscribed(t *testing.T, mr *miniredis.Miniredis, channel string, atLeast int) {
+	t.Helper()
+	waitFor(t, "alertador assinar "+channel, func() bool {
+		return mr.PubSubNumSub(channel)[channel] >= atLeast
+	})
+}
+
+func costEvent(slug, day string, cost, limit float64) redisx.CostAlertEvent {
+	return redisx.CostAlertEvent{
+		TenantSlug: slug, TenantID: "id-" + slug, Day: day,
+		CostBRL: cost, LimitBRL: limit, TSUnix: time.Now().Unix(),
+	}
+}
+
+func TestAlerter_CostAlertEndToEnd(t *testing.T) {
+	a, rdb, mr, chatwoot, clickup, brevo := newAlerterTestRig(t)
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	go a.Run(ctxA)
+	waitSubscribed(t, mr, redisx.CostAlertEventsChannel, 1)
+
+	ctx := context.Background()
+	ev := costEvent("acme", "2026-12-10", 52.3, 50)
+
+	// Mesmo tenant e dia publicado duas vezes: 1 envio em ClickUp e Brevo,
+	// nenhum no Chatwoot (warning não pagina WhatsApp).
+	for i := 0; i < 2; i++ {
+		if err := redisx.PublishCostAlertEvent(ctx, rdb, ev); err != nil {
+			t.Fatalf("publish #%d: %v", i, err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	waitFor(t, "alerta de custo chegar ao ClickUp e ao Brevo", func() bool {
+		return clickup.callCount() == 1 && brevo.callCount() == 1
+	})
+	time.Sleep(150 * time.Millisecond) // deixa um 2º envio (incorreto) aparecer
+	if clickup.callCount() != 1 || brevo.callCount() != 1 || chatwoot.callCount() != 0 {
+		t.Fatalf("dedup/matriz falhou: clickup=%d brevo=%d chatwoot=%d, want 1/1/0",
+			clickup.callCount(), brevo.callCount(), chatwoot.callCount())
+	}
+	clickup.mu.Lock()
+	first := clickup.calls[0]
+	clickup.mu.Unlock()
+	if first.Fingerprint != "costdaily:acme:2026-12-10" || first.Severity != SeverityWarning {
+		t.Errorf("mensagem enviada = %+v", first)
+	}
+
+	// Dia seguinte: fingerprint novo, envia de novo.
+	if err := redisx.PublishCostAlertEvent(ctx, rdb, costEvent("acme", "2026-12-11", 61, 50)); err != nil {
+		t.Fatalf("publish dia 2: %v", err)
+	}
+	waitFor(t, "alerta do dia seguinte", func() bool {
+		return clickup.callCount() == 2 && brevo.callCount() == 2
+	})
+
+	// Restart: derruba o alertador, sobe outro (canais novos) sobre o MESMO Redis.
+	// A chave de dedup sobrevive, então o evento repetido não reenvia; um dia
+	// novo prova que o segundo alertador está vivo.
+	cancelA()
+	waitFor(t, "alertador antigo largar a assinatura", func() bool {
+		return mr.PubSubNumSub(redisx.CostAlertEventsChannel)[redisx.CostAlertEventsChannel] == 0
+	})
+	click2 := newRecordingChannel(&FakeClickUp{})
+	brevo2 := newRecordingChannel(&FakeBrevo{})
+	a2 := NewAlerter(rdb, []Channel{click2, brevo2}, nil)
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	go a2.Run(ctxB)
+	waitSubscribed(t, mr, redisx.CostAlertEventsChannel, 1)
+
+	if err := redisx.PublishCostAlertEvent(ctx, rdb, ev); err != nil {
+		t.Fatalf("publish após restart: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if click2.callCount() != 0 || brevo2.callCount() != 0 {
+		t.Fatalf("restart duplicou o alerta: clickup=%d brevo=%d, want 0/0", click2.callCount(), brevo2.callCount())
+	}
+	if err := redisx.PublishCostAlertEvent(ctx, rdb, costEvent("acme", "2026-12-12", 70, 50)); err != nil {
+		t.Fatalf("publish dia 3: %v", err)
+	}
+	waitFor(t, "segundo alertador entregar um dia novo", func() bool {
+		return click2.callCount() == 1 && brevo2.callCount() == 1
+	})
+}
+
+// Dois tenants no mesmo dia têm fingerprints independentes.
+func TestAlerter_CostAlertTenantsIndependentes(t *testing.T) {
+	a, rdb, mr, _, clickup, brevo := newAlerterTestRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Run(ctx)
+	waitSubscribed(t, mr, redisx.CostAlertEventsChannel, 1)
+
+	for _, slug := range []string{"acme", "globex"} {
+		if err := redisx.PublishCostAlertEvent(ctx, rdb, costEvent(slug, "2026-12-10", 60, 50)); err != nil {
+			t.Fatalf("publish %s: %v", slug, err)
+		}
+	}
+	waitFor(t, "um alerta por tenant", func() bool {
+		return clickup.callCount() == 2 && brevo.callCount() == 2
+	})
+}

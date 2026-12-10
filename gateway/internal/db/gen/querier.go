@@ -333,6 +333,13 @@ type Querier interface {
 	// coberto por créditos (caixa real = 0); external_cash_brl = demais upstreams
 	// externos, pagos em caixa.
 	SumEconomyTokensRange(ctx context.Context, arg SumEconomyTokensRangeParams) (SumEconomyTokensRangeRow, error)
+	// quick 261210-acd: custo externo EM CAIXA por tenant numa janela, para o alerta
+	// de custo diário. Mesma definição de "caixa" de SumEconomyTokensRange (acima):
+	// exclui o Haiku pago com créditos (upstream anthropic-haiku) e o phantom do
+	// self-hosted (cost_local_phantom_brl nem é lido). Intervalo semiaberto
+	// [from_ts, to_ts). Tenant sem evento na janela não aparece (o chamador trata
+	// como 0). Usa o índice (tenant_id, ts DESC).
+	SumExternalCashByTenantRange(ctx context.Context, arg SumExternalCashByTenantRangeParams) ([]SumExternalCashByTenantRangeRow, error)
 	// GATEWAY-WIDE phantom series for GET /admin/economy (OBS-09). The deliberate
 	// omission of `WHERE tenant_id = $1` is the OBS-09 blocker fix: operations.go
 	// could not populate phantom_month_brl because no no-tenant-filter sum existed.
@@ -432,6 +439,11 @@ type Querier interface {
 	// offer_id, instance_id, and accepted dph price; appends an event to the JSONB
 	// timeline. event_json is a single object {ts, from_state, to_state, reason, payload}.
 	UpdatePrimaryLifecycleVastIDs(ctx context.Context, arg UpdatePrimaryLifecycleVastIDsParams) error
+	// quick 261210-acd: limite diário em R$ do custo externo em caixa que dispara o
+	// alerta do gateway (NULL limpa = sem alerta). A CHECK da coluna (0046) rejeita
+	// valor <= 0. Dispara o trigger tenants_update_notify (0046 inclui
+	// daily_cost_alert_brl no WHEN), então o tenants.Loader de cada réplica recarrega.
+	UpdateTenantDailyCostAlert(ctx context.Context, arg UpdateTenantDailyCostAlertParams) (int64, error)
 	// Phase 23 (HAIKU-05): override de effort/thinking do LLM por tenant (NULL limpa).
 	// A CHECK da coluna (0041) rejeita valores fora de off/low/medium/high/xhigh/max.
 	// Dispara o trigger tenants_update_notify (0041 inclui llm_effort no WHEN), então
