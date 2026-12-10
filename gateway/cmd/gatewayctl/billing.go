@@ -1,21 +1,19 @@
 // Package main (billing.go): `gatewayctl billing` + `gatewayctl usage`
 // subcommand families.
 //
-//	billing reconcile [--from --to] [--apply]
+//	billing reconcile [--date D | --from D --to D] [--apply]
 //	    Compare SUM(billing_events) per (tenant,day) vs usage_counters cache.
 //	    Alarm on drift > 0.1%. With --apply, rewrite usage_counters from the
-//	    authoritative billing_events SUM (D-D4 reconcile semantics).
+//	    authoritative billing_events SUM (D-D4 reconcile semantics). Works for
+//	    today (default) and for past days; see billing_reconcile.go.
 //	usage report --tenant <slug|uuid> --from <ISO-date> --to <ISO-date>
 //	             [--format table|json]
 //	    Per-tenant billing breakdown, day granularity. Queries billing_events
 //	    directly (NOT usage_counters cache) — authoritative for reports per
 //	    D-D2. Format json emits the same SC-3 shape as GET /admin/usage.
 //
-// The reconcile implementation compares only usage_counters rows for the
-// CURRENT day (usage_counters.sql exposes GetUsageCountersToday). For
-// arbitrary past days, 04-08's integration suite adds a GetUsageCountersForDay
-// variant; this CLI keeps the comparison to today so Wave 4 ships without
-// a schema / sqlc change.
+// The reconcile reads the cache of any day via GetUsageCountersForDay (quick
+// 261210-rcd); before that it only compared the CURRENT day.
 package main
 
 import (
@@ -24,7 +22,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"math"
 	"os"
 	"text/tabwriter"
 	"time"
@@ -62,24 +59,28 @@ func runBilling(ctx context.Context, args []string, log *slog.Logger) int {
 
 // runBillingReconcile implements
 //
-//	gatewayctl billing reconcile [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--apply]
+//	gatewayctl billing reconcile [--date YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD] [--apply]
 //
 // Range defaults to "today" (00:00 to 24:00 in America/Sao_Paulo). For each
-// active tenant, compares the SUM over billing_events rows in the range vs
-// the usage_counters cache for today (the cache only holds the current day
-// under the current sqlc surface — see package doc). Drift above
-// driftThresholdPercent is written to stderr. Exit code:
+// tenant, compares the SUM over billing_events rows of each day in the range
+// vs the usage_counters row of THAT day. Drift above driftThresholdPercent is
+// written to stderr, followed by a per-field table (counter before / billing
+// target / delta / after). Exit code:
 //
 //	0 — no drift found (or --apply succeeded)
 //	1 — drift found AND --apply not supplied (operator must investigate)
-//	2 — flag parse / invalid date
+//	2 — flag parse / invalid date / future day / --apply on a past day
+//	    without an explicit date
 //
 // With --apply, the authoritative SUM is rewritten into usage_counters via
-// ResetUsageCountersForReconcile (idempotent UPSERT).
+// ResetUsageCountersForReconcile (absolute UPSERT, idempotent: running it
+// twice leaves the same row and the second run finds no drift). Past days need
+// an explicit --date (or --from and --to); future days are refused.
 func runBillingReconcile(ctx context.Context, args []string, log *slog.Logger) int {
 	fs := flag.NewFlagSet("billing reconcile", flag.ExitOnError)
+	dateS := fs.String("date", "", "single ISO date (YYYY-MM-DD); excludes --from/--to. Required (or --from and --to) for --apply on a past day")
 	fromS := fs.String("from", "", "ISO date (YYYY-MM-DD); default = today")
-	toS := fs.String("to", "", "ISO date (YYYY-MM-DD); default = today")
+	toS := fs.String("to", "", "ISO date (YYYY-MM-DD, inclusive); default = today")
 	apply := fs.Bool("apply", false, "rewrite usage_counters from billing_events on drift")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -91,26 +92,11 @@ func runBillingReconcile(ctx context.Context, args []string, log *slog.Logger) i
 		return 1
 	}
 	now := time.Now().In(loc)
-	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	to := from.Add(24 * time.Hour)
-	if *fromS != "" {
-		t, err := time.ParseInLocation("2006-01-02", *fromS, loc)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "parse --from: %v\n", err)
-			return 2
-		}
-		from = t
-	}
-	if *toS != "" {
-		t, err := time.ParseInLocation("2006-01-02", *toS, loc)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "parse --to: %v\n", err)
-			return 2
-		}
-		to = t.Add(24 * time.Hour) // exclusive end
-	}
-	if !from.Before(to) {
-		fmt.Fprintf(os.Stderr, "invalid range: --from must be before --to\n")
+	rng, err := resolveReconcileRange(reconcileFlags{
+		date: *dateS, from: *fromS, to: *toS, apply: *apply,
+	}, now)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 2
 	}
 
@@ -120,129 +106,12 @@ func runBillingReconcile(ctx context.Context, args []string, log *slog.Logger) i
 		return 1
 	}
 	defer pool.Close()
-	q := gen.New(pool)
 
-	tenants, err := q.ListTenantsForLoader(ctx)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	anyDrift, err := reconcileDays(ctx, gen.New(pool), log, rng, today, *apply, os.Stdout, os.Stderr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "list tenants: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
-	}
-
-	todayLocal := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-
-	// quick 261020 (OPERACOES-28152): usage_counters.tokens_in é o contador
-	// da cota com o cache ponderado pelo preço (billing.QuotaTokensIn). O
-	// reconcile compara/reescreve com a MESMA fórmula — senão o --apply
-	// desfaria a ponderação. Usa os preços vigentes (valid_to IS NULL).
-	priceRows, err := q.ListActivePrices(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "list active prices: %v\n", err)
-		return 1
-	}
-	prices := billing.NewPricesLoaderFromRows(priceRows, log)
-
-	anyDrift := false
-	for _, tenant := range tenants {
-		days, err := q.SumBillingEventsByDate(ctx, gen.SumBillingEventsByDateParams{
-			TenantID: tenant.ID,
-			Ts:       from,
-			Ts_2:     to,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "sum billing events (tenant=%s): %v\n", tenant.Slug, err)
-			return 1
-		}
-		if len(days) == 0 {
-			continue
-		}
-		// Cache is only queryable for TODAY in the current sqlc surface; the
-		// reconcile comparison below applies only to the today row and any
-		// other day rows are reported as "cache unavailable" so the operator
-		// still sees drift analysis structure.
-		cachedToday, cacheErr := q.GetUsageCountersToday(ctx, tenant.ID)
-
-		quotaGroups, err := q.SumBillingQuotaTokensByDate(ctx, gen.SumBillingQuotaTokensByDateParams{
-			LongContextThreshold: billing.AnthropicLongContextThreshold,
-			TenantID:             tenant.ID,
-			FromTs:               from,
-			ToTs:                 to,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "sum quota tokens (tenant=%s): %v\n", tenant.Slug, err)
-			return 1
-		}
-		quotaIn := quotaTokensInByDate(prices, quotaGroups)
-
-		for _, day := range days {
-			dayQuotaIn := day.TokensIn
-			if v, ok := quotaIn[formatDate(day.Date)]; ok {
-				dayQuotaIn = v
-			}
-			billingSum := dayQuotaIn + day.TokensOut
-
-			// Only the row whose date matches today's local date can be
-			// compared against GetUsageCountersToday. Other rows are treated
-			// as "drift unknown" — not an error, but surfaced for operator
-			// visibility.
-			var cachedSum int64
-			dayIsToday := day.Date.Valid && sameYMD(day.Date.Time, todayLocal)
-			if dayIsToday {
-				if cacheErr == nil {
-					cachedSum = cachedToday.TokensIn + cachedToday.TokensOut
-				}
-			} else {
-				fmt.Fprintf(os.Stderr,
-					"INFO tenant=%s date=%s billing=%d cached=?? (historical; cache query restricted to today)\n",
-					tenant.Slug, formatDate(day.Date), billingSum)
-				continue
-			}
-
-			if billingSum == 0 && cachedSum == 0 {
-				continue
-			}
-			var drift float64
-			if billingSum > 0 {
-				drift = math.Abs(float64(billingSum-cachedSum)) / float64(billingSum) * 100.0
-			} else {
-				drift = 100.0 // cached has value, billing does not → full drift
-			}
-			if drift <= driftThresholdPercent {
-				continue
-			}
-
-			anyDrift = true
-			fmt.Fprintf(os.Stderr,
-				"DRIFT tenant=%s date=%s billing=%d cached=%d drift=%.4f%%\n",
-				tenant.Slug, formatDate(day.Date), billingSum, cachedSum, drift)
-
-			if *apply {
-				// Rewrite usage_counters from billing_events. phantom +
-				// external flow directly from the SumBillingEventsByDate row.
-				phantom := day.CostLocalPhantomBrl
-				external := day.CostExternalBrl
-				// Cast audio_seconds (float32 on billing SUM) → bigint for
-				// usage_counters storage; integer seconds is the contract.
-				audioSec := int64(math.Round(float64(day.AudioSeconds)))
-
-				if err := q.ResetUsageCountersForReconcile(ctx, gen.ResetUsageCountersForReconcileParams{
-					TenantID:            tenant.ID,
-					Date:                day.Date,
-					TokensIn:            dayQuotaIn,
-					TokensOut:           day.TokensOut,
-					AudioSeconds:        audioSec,
-					EmbedsCount:         day.EmbedsCount,
-					CostLocalPhantomBrl: phantom,
-					CostExternalBrl:     external,
-					RequestsCount:       day.RequestsCount,
-				}); err != nil {
-					fmt.Fprintf(os.Stderr, "apply tenant=%s date=%s: %v\n",
-						tenant.Slug, formatDate(day.Date), err)
-					return 1
-				}
-				log.Info("usage_counters rewritten from billing",
-					"tenant", tenant.Slug, "date", formatDate(day.Date))
-			}
-		}
 	}
 
 	if anyDrift && !*apply {
@@ -485,13 +354,4 @@ func formatDate(d pgtype.Date) string {
 		return "-"
 	}
 	return d.Time.Format("2006-01-02")
-}
-
-// sameYMD returns true if a and b fall on the same year-month-day (in their
-// native locations). Used by the reconcile loop to match a billing SUM row
-// against the today-only usage_counters cache query.
-func sameYMD(a, b time.Time) bool {
-	ay, am, ad := a.Date()
-	by, bm, bd := b.Date()
-	return ay == by && am == bm && ad == bd
 }
