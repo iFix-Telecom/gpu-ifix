@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,14 +28,18 @@ import (
 
 // upSpec describes one upstream of a status-cascade fixture.
 type upSpec struct {
-	name     string
-	tier     int
-	prio     int
-	status   int    // response status the httptest upstream answers
-	body     string // response body
-	noProxy  bool   // do not register a proxy for this upstream
-	skipErr  bool   // interceptor emits a SkipBreaker()=true error instead
-	noStatus bool   // do NOT compose ChatRetryableStatusInterceptor (final candidate)
+	name    string
+	tier    int
+	prio    int
+	status  int               // response status the httptest upstream answers
+	body    string            // response body
+	headers map[string]string // extra response headers (e.g. Retry-After)
+	noProxy bool              // do not register a proxy for this upstream
+	skipErr bool              // interceptor emits a SkipBreaker()=true error instead
+
+	// maxTokensIn is the upstream's circuit_config.max_tokens_in ceiling
+	// (0 = none): a candidate whose ceiling the request exceeds is skipped.
+	maxTokensIn int
 }
 
 type statusCascadeFixture struct {
@@ -42,6 +47,9 @@ type statusCascadeFixture struct {
 	hits map[string]*int64
 	cfg  DispatcherConfig
 	mux  http.Handler
+
+	// recv is the last request body each upstream received (name → string).
+	recv sync.Map
 }
 
 // skipBreakerErr models the 23-05 "chaves esgotadas" error: cascades like a
@@ -81,6 +89,7 @@ func newStatusCascadeFixture(t *testing.T, pins ModelPinner, specs ...upSpec) *s
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close(); mr.Close() })
 
+	f := &statusCascadeFixture{}
 	hits := map[string]*int64{}
 	proxies := map[string]http.Handler{}
 	var cfgs []upstreams.UpstreamConfig
@@ -88,25 +97,35 @@ func newStatusCascadeFixture(t *testing.T, pins ModelPinner, specs ...upSpec) *s
 		s := s
 		n := new(int64)
 		hits[s.name] = n
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			atomic.AddInt64(n, 1)
+			got, _ := io.ReadAll(req.Body)
+			f.recv.Store(s.name, string(got))
 			w.Header().Set("Content-Type", "application/json")
+			for k, v := range s.headers {
+				w.Header().Set(k, v)
+			}
 			w.WriteHeader(s.status)
 			_, _ = w.Write([]byte(s.body))
 		}))
 		t.Cleanup(srv.Close)
-		cfgs = append(cfgs, upstreams.UpstreamConfig{
+		uc := upstreams.UpstreamConfig{
 			Name: s.name, Role: "llm", Tier: s.tier, TierPriority: s.prio, URL: srv.URL, Enabled: true,
-		})
+		}
+		uc.CircuitConfig.MaxTokensIn = s.maxTokensIn
+		cfgs = append(cfgs, uc)
 		if s.noProxy {
 			continue
 		}
+		// Production shape (quick 261210-fnl): EVERY external chat upstream
+		// composes the status interceptor; whether a hop is the last one is
+		// decided per request by the dispatcher (dispatchResult.last), never by
+		// how the proxy was built.
 		var ics []ProxyResponseInterceptor
-		switch {
-		case s.skipErr:
+		if s.skipErr {
 			ics = append(ics, skipBreakerIC{})
-		case !s.noStatus:
-			ics = append(ics, ChatRetryableStatusInterceptor())
+		} else {
+			ics = append(ics, ExternalChatInterceptors(false))
 		}
 		proxies[s.name] = newStatusReverseProxy(t, s.name, srv.URL, ics...)
 	}
@@ -122,7 +141,15 @@ func newStatusCascadeFixture(t *testing.T, pins ModelPinner, specs ...upSpec) *s
 		Pins:    pins,
 		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	return &statusCascadeFixture{bs: bs, hits: hits, cfg: cfg, mux: NewDispatcher(cfg)}
+	f.bs, f.hits, f.cfg, f.mux = bs, hits, cfg, NewDispatcher(cfg)
+	return f
+}
+
+// received returns the last body upstream name got ("" if none).
+func (f *statusCascadeFixture) received(name string) string {
+	v, _ := f.recv.Load(name)
+	s, _ := v.(string)
+	return s
 }
 
 func (f *statusCascadeFixture) hit(name string) int64 { return atomic.LoadInt64(f.hits[name]) }
@@ -437,12 +464,13 @@ func TestDispatchPinned_Routing404CascadesWithoutBreaker(t *testing.T) {
 	}
 }
 
-// Production shape: A 404 roteamento (interceptor) → B final (sem
-// interceptor) 404 roteamento → client gets B's real 404 byte-identical.
+// Production shape (quick 261210-fnl: both compose the interceptor, the last
+// hop is decided per request): A 404 roteamento → B (last hop) 404
+// roteamento → client gets B's real 404 byte-identical.
 func TestDispatchPinned_Routing404FinalReturnsReal404(t *testing.T) {
 	f := newStatusCascadeFixture(t, stubPinner{"m": {"a", "b"}},
 		upSpec{name: "a", tier: 1, prio: 0, status: 404, body: routing404MaxPrice},
-		upSpec{name: "b", tier: 1, prio: 10, status: 404, body: routing404Only, noStatus: true},
+		upSpec{name: "b", tier: 1, prio: 10, status: 404, body: routing404Only},
 	)
 	rw := httptest.NewRecorder()
 	f.mux.ServeHTTP(rw, makeRequest(t, `{"model":"m"}`, auth.DataClassNormal))

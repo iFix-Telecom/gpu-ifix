@@ -833,8 +833,8 @@ func main() {
 			)
 		}
 	}
-	// Phase 23-14 — ③ openrouter-deepseek, salto FINAL (devolve o próprio
-	// erro). Registrado a partir do config (mesmos envs da linha, contrato da
+	// Phase 23-14 — ③ openrouter-deepseek (já não é "salto final" fixo: quick
+	// 261210-fnl). Registrado a partir do config (mesmos envs da linha, contrato da
 	// 0041) e NÃO do loader: a linha nasce enabled=false e o mapa de proxies
 	// só é montado no boot — habilitar depois não exigiria restart. Enquanto a
 	// linha estiver disabled o loader não a lista e o dispatcher não a escolhe.
@@ -846,7 +846,9 @@ func main() {
 			URL:        cfg.UpstreamOpenRouterChatURL,
 			AuthBearer: cfg.UpstreamOpenRouterChatAuthBearer,
 		}
-		dsProxy, perr := buildOpenRouterChatProxy(dsUp, "openrouter-deepseek", llmExternalHeaderTimeout, true, cfg, log,
+		// Quick 261210-fnl: final=false — o último salto é decidido por requisição
+		// pelo dispatcher (dispatchResult.last), não por este upstream.
+		dsProxy, perr := buildOpenRouterChatProxy(dsUp, "openrouter-deepseek", llmExternalHeaderTimeout, false, cfg, log,
 			auditInterceptor, toolCallInterceptor, usageInterceptor, resolver, tenantsLoader)
 		if perr != nil {
 			log.Warn("build openrouter-deepseek proxy", "err", perr)
@@ -2127,7 +2129,9 @@ var (
 // openrouter-deepseek = ③); headerTimeout = UPSTREAM_LLM_EXTERNAL_HEADER_TIMEOUT_SECONDS;
 // final=false compõe ChatRetryableStatusInterceptor primeiro e embrulha o
 // transporte em NewChatFallthroughTransport (timeout de cabeçalho cascateia);
-// final=true (③) usa transporte puro e devolve o próprio erro ao cliente.
+// final=true usa transporte puro e devolve o próprio erro ao cliente. Quick
+// 261210-fnl: produção passa false para ② e ③ — quem é o último salto é
+// decidido por requisição (dispatchResult.last), não pelo nome do upstream.
 func buildOpenRouterChatProxy(u upstreams.UpstreamConfig, name string, headerTimeout time.Duration, final bool,
 	cfg config.Config, log *slog.Logger,
 	auditInterceptor *audit.AuditInterceptor,

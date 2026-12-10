@@ -17,6 +17,15 @@
 // Esse 404 NÃO conta no breaker (SkipBreaker): é decisão de roteamento da
 // linha do alias, não degradação do upstream, que é compartilhado por vários
 // aliases. Qualquer outro 404 segue ao cliente como antes.
+//
+// Último salto POR REQUISIÇÃO (quick 261210-fnl): o interceptor entra em TODO
+// upstream de chat externo e o dispatcher marca, em cada requisição, qual é o
+// último candidato que de fato será tentado (dispatchResult.last, decidido
+// pela posição na cadeia montada para o alias — ver laterCandidateDispatched).
+// Nesse salto não há para onde cascatear: a falha passa ao cliente como veio
+// (todos os headers, corpo inteiro) e fica registrada em dispatchResult.passedErr
+// para o breaker. Antes, o "final" era fixo por nome de upstream no boot e não
+// acompanhava a ordem editável do alias.
 package proxy
 
 import (
@@ -67,10 +76,13 @@ type chatRetryableStatusInterceptor struct{}
 // ComposeInterceptors (antes de billing/audit), para que o status retryable
 // vire fallthrough antes de qualquer contabilização (wiring no 23-14).
 //
-// O candidato FINAL da cadeia não deve compô-lo: sem próximo salto, o sentinel
-// só trocaria o erro real do upstream pelo envelope genérico de exaustão. (Com
-// o lastStatus/lastBody deste plano o dano seria menor, mas o caminho direto
-// continua sendo o mais fiel.)
+// O candidato FINAL da cadeia não cascateia: sem próximo salto, o sentinel só
+// trocaria o erro real do upstream pelo envelope de exaustão (corpo cortado em
+// 8 KiB, só o Content-Type preservado). Quem sabe qual é o último salto é o
+// dispatcher, por requisição (dispatchResult.last, quick 261210-fnl): com
+// last == true a resposta passa como veio e o interceptor só registra a falha
+// em dispatchResult.passedErr; com last == false (ou sem dispatchResult) vale
+// o comportamento de sempre.
 //
 // Diferença intencional em relação ao chatOverContextInterceptor: NÃO consulta
 // streamingFlagFrom. Status != 2xx chega antes de qualquer byte de SSE (o
@@ -97,11 +109,14 @@ func (f composedInterceptor) Intercept(resp *http.Response) error { return f(res
 // openrouter-deepseek, openrouter-tts) e o teste de integração usam este
 // mesmo construtor, então o teste prova a composição de produção.
 //
-//   - final=false (passo com próximo salto): ChatRetryableStatusInterceptor
-//     PRIMEIRO, depois rest — status retryable vira fallthrough antes de
-//     qualquer contabilização.
-//   - final=true (último salto, ③): só rest — o erro real do upstream segue
-//     ao cliente.
+//   - final=false: ChatRetryableStatusInterceptor PRIMEIRO, depois rest —
+//     status retryable vira fallthrough antes de qualquer contabilização. É o
+//     que produção usa para TODO upstream de chat externo: quem é o último
+//     salto é decidido por requisição (dispatchResult.last), não aqui.
+//   - final=true: só rest — upstream que NUNCA cascateia, por construção.
+//     Produção não usa (quick 261210-fnl: o ③ openrouter-deepseek era o único
+//     e ficava preso no fim mesmo no meio da ordem do alias); resta para
+//     testes e proxies standalone.
 //
 // O ① (anthropic-haiku) não usa este helper: o BuildAnthropicProxy (23-12)
 // já compõe tradução Anthropic→OpenAI e só então o mesmo interceptor de
@@ -179,7 +194,8 @@ func (chatRetryableStatusInterceptor) Intercept(resp *http.Response) error {
 	}
 	// Ninguém re-roteia (proxy standalone / caminho sem dispatchTo): o
 	// ErrorHandler transformaria o sentinel em 502 — pior que o erro honesto.
-	if dispatchResultFrom(resp.Request.Context()) == nil {
+	dr := dispatchResultFrom(resp.Request.Context())
+	if dr == nil {
 		return nil
 	}
 	var peek []byte
@@ -195,22 +211,41 @@ func (chatRetryableStatusInterceptor) Intercept(resp *http.Response) error {
 		if readErr != nil || !isRoutingFilter404(peek) {
 			return nil
 		}
-		return &chatUpstreamStatusError{
+		return cascadeOrPass(dr, &chatUpstreamStatusError{
 			status:      resp.StatusCode,
 			body:        peek,
 			contentType: resp.Header.Get("Content-Type"),
 			skipBreaker: true,
-		}
+		})
 	}
 	if readErr != nil {
 		// Corpo ilegível: ainda cascateia (o status já basta), sem corpo.
 		peek = nil
 	}
-	return &chatUpstreamStatusError{
+	return cascadeOrPass(dr, &chatUpstreamStatusError{
 		status:      resp.StatusCode,
 		body:        peek,
 		contentType: resp.Header.Get("Content-Type"),
+	})
+}
+
+// cascadeOrPass decide o destino de uma falha cascateável (status retryable ou
+// 404 de roteamento): cascateia (devolve o sentinel) ou, no último salto da
+// cadeia da requisição, deixa a resposta real seguir ao cliente.
+//
+// Quick 261210-fnl: dr.last é estampado pelo dispatcher por requisição. No
+// último salto não há próximo candidato, então o sentinel só trocaria o erro
+// real pelo caminho de exaustão (corpo cortado em 8 KiB, headers perdidos). A
+// falha fica em dr.passedErr: o corpo já foi devolvido ao cliente, mas o
+// dispatcher ainda precisa dela para o breaker (recordCommitted) — sem isso
+// um 5xx do último salto não contaria como falha e um 429/402 contaria como
+// SUCESSO (recordServed registra sucesso para status < 500).
+func cascadeOrPass(dr *dispatchResult, err *chatUpstreamStatusError) error {
+	if dr.last {
+		dr.passedErr = err
+		return nil
 	}
+	return err
 }
 
 // chatUpstreamStatusError é o erro de fallthrough emitido para um status
