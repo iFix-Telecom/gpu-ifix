@@ -102,6 +102,25 @@ type dispatchResult struct {
 	// (0 when nothing was written). Quick 261108-pnd: lets the cascade tell a
 	// real success (<500) from a terminal 502 before recording breaker success.
 	status int
+
+	// last is stamped by the dispatcher BEFORE ServeHTTP (dispatchTo): true when
+	// no later candidate of THIS request's chain will actually be dispatched, so
+	// the hop is the last one and its own error is the answer. Quick 261210-fnl:
+	// before, the "last hop" was a property of the upstream NAME fixed at boot
+	// (the proxy was built without the status interceptor), so it ignored the
+	// per-alias order (model_aliases.priority). The chat status interceptor
+	// reads it: with last set a cascadable status passes through verbatim
+	// (every header, whole body) instead of becoming the cascade sentinel.
+	// Zero value = not last = may cascade (the safe default: a path that never
+	// stamps it degrades to the exhaustion path, which still returns the real
+	// status).
+	last bool
+
+	// passedErr is set by the chat status interceptor when it let a cascadable
+	// upstream failure (retryable status, routing 404) through to the client
+	// because last was set. The dispatcher uses it for the breaker bookkeeping
+	// the cascade path would have done (recordCommitted).
+	passedErr error
 }
 
 // statusRecorder captures the status code written through it. Unwrap keeps
@@ -553,7 +572,7 @@ func NewDispatcher(cfg DispatcherConfig) http.Handler {
 			// non-replayable, replayable=false → we still dispatch tier-0 but
 			// a dial failure takes the normal 502 path (no fallthrough).
 			restoreBody, replayable := prepareReplayBody(r)
-			res := cfg.dispatchTo(w, r, t0.Name, streaming, log)
+			res := cfg.dispatchTo(w, r, t0.Name, streaming, false, log)
 			if !res.fallthrough_ || res.wrote {
 				// Terminal: successful response OR a committed 502/non-dial
 				// error (D-07 — never re-dispatch after a byte was written).
@@ -641,7 +660,7 @@ func NewDispatcher(cfg DispatcherConfig) http.Handler {
 			// If the post-retry dispatch ALSO hits a pre-byte dial failure,
 			// the ErrorHandler suppressed the write; a sensitive tenant MUST
 			// still 503-block, never fall through (D-10 HARD GATE).
-			res := cfg.dispatchTo(w, r, t0.Name, streaming, log)
+			res := cfg.dispatchTo(w, r, t0.Name, streaming, false, log)
 			if res.fallthrough_ && !res.wrote {
 				// 261001-fjk: STT OOM skips the breaker penalty here too; the
 				// 503 sensitive block below is unconditional (RES-08).
@@ -808,7 +827,14 @@ func (cfg DispatcherConfig) dispatchPinned(w http.ResponseWriter, r *http.Reques
 		if restoreBody != nil {
 			restoreBody()
 		}
-		res := cfg.dispatchTo(w, r, c.u.Name, streaming, log)
+		// Quick 261210-fnl: last hop = no later candidate of THIS roster order
+		// will be dispatched (sensitive/no-proxy/over-ceiling ones don't count).
+		// The tier-0 token-cap guard above is NOT replayed for later candidates
+		// (it can hit the network): a trailing tier-0 later skipped by it just
+		// leaves this hop to the exhaustion path (real status, no extra headers).
+		isLast := !cfg.laterCandidateDispatched(r, restoreBody, log, roster, order, k,
+			&estTokensIn, &tenantLabel, func(idx int) bool { return sensitive && candidates[idx].external })
+		res := cfg.dispatchTo(w, r, c.u.Name, streaming, isLast, log)
 		if res.fallthrough_ && !res.wrote {
 			if countsAsBreakerFailure(res.err) {
 				cfg.recordFallthroughFailure(r, c.u.Name, res.err, log)
@@ -819,7 +845,7 @@ func (cfg DispatcherConfig) dispatchPinned(w http.ResponseWriter, r *http.Reques
 			}
 			continue
 		}
-		cfg.recordServed(r, c.u.Name, trial[k], res.status, log)
+		cfg.recordCommitted(r, c.u.Name, trial[k], res, log)
 		return // committed (success or terminal error envelope)
 	}
 
@@ -917,7 +943,16 @@ func (cfg DispatcherConfig) dispatchOverrideCascade(w http.ResponseWriter, r *ht
 	// without a ceiling).
 	estTokensIn, tenantLabel := maxTokensInUncomputed, ""
 	var lastErr *dispatchResult
-	for _, t1 := range cfg.Loader.ResolveAllTier1(cfg.Role) {
+	tier1 := cfg.Loader.ResolveAllTier1(cfg.Role)
+	// Quick 261210-fnl: ONE breaker snapshot per request, read by both the loop
+	// and the last-hop lookahead, so they cannot disagree about who is OPEN.
+	states := make([]gobreaker.State, len(tier1))
+	posOrder := make([]int, len(tier1))
+	for i, t := range tier1 {
+		states[i] = cfg.Breaker.EffectiveState(t.Name)
+		posOrder[i] = i
+	}
+	for i, t1 := range tier1 {
 		if t1.CircuitConfig.MaxTokensIn > 0 {
 			if estTokensIn == maxTokensInUncomputed {
 				estTokensIn, tenantLabel = cfg.estimateInputForCeiling(r, restoreBody, log)
@@ -926,7 +961,7 @@ func (cfg DispatcherConfig) dispatchOverrideCascade(w http.ResponseWriter, r *ht
 				continue
 			}
 		}
-		st := cfg.Breaker.EffectiveState(t1.Name)
+		st := states[i]
 		if st == gobreaker.StateOpen {
 			continue
 		}
@@ -938,7 +973,9 @@ func (cfg DispatcherConfig) dispatchOverrideCascade(w http.ResponseWriter, r *ht
 		if restoreBody != nil {
 			restoreBody()
 		}
-		res := cfg.dispatchTo(w, r, t1.Name, streaming, log)
+		isLast := !cfg.laterCandidateDispatched(r, restoreBody, log, tier1, posOrder, i,
+			&estTokensIn, &tenantLabel, func(idx int) bool { return states[idx] == gobreaker.StateOpen })
+		res := cfg.dispatchTo(w, r, t1.Name, streaming, isLast, log)
 		if res.fallthrough_ && !res.wrote {
 			if countsAsBreakerFailure(res.err) {
 				cfg.recordFallthroughFailure(r, t1.Name, res.err, log)
@@ -949,7 +986,7 @@ func (cfg DispatcherConfig) dispatchOverrideCascade(w http.ResponseWriter, r *ht
 			}
 			continue
 		}
-		cfg.recordServed(r, t1.Name, st == gobreaker.StateHalfOpen, res.status, log)
+		cfg.recordCommitted(r, t1.Name, st == gobreaker.StateHalfOpen, res, log)
 		return
 	}
 	if writeLastUpstreamError(w, lastErr) {
@@ -994,6 +1031,13 @@ func (cfg DispatcherConfig) estimateInputForCeiling(r *http.Request, restoreBody
 	return est, tenant
 }
 
+// maxTokensInExceeded is the pure comparison behind overMaxTokensIn (no metric,
+// no log), shared with the last-hop lookahead (laterCandidateDispatched).
+func maxTokensInExceeded(u upstreams.UpstreamConfig, estTokensIn int) bool {
+	mx := u.CircuitConfig.MaxTokensIn
+	return mx > 0 && estTokensIn > mx
+}
+
 // overMaxTokensIn reports whether candidate u must be skipped because the
 // request's estimated input exceeds u's per-upstream max_tokens_in ceiling,
 // emitting the metric + log when it does (quick 17u65kmjaet). The caller skips
@@ -1001,15 +1045,78 @@ func (cfg DispatcherConfig) estimateInputForCeiling(r *http.Request, restoreBody
 // just does not fit its cost profile (Haiku 5.5 charges 5× input above 100k
 // tokens). Generic: keyed only on u.CircuitConfig.MaxTokensIn, never on a name.
 func (cfg DispatcherConfig) overMaxTokensIn(r *http.Request, u upstreams.UpstreamConfig, estTokensIn int, tenant string, log *slog.Logger) bool {
-	mx := u.CircuitConfig.MaxTokensIn
-	if mx <= 0 || estTokensIn <= mx {
+	if !maxTokensInExceeded(u, estTokensIn) {
 		return false
 	}
+	mx := u.CircuitConfig.MaxTokensIn
 	obs.MaxTokensInSkippedTotal.WithLabelValues(tenant, u.Name).Inc()
 	log.Warn("input over per-upstream max_tokens_in; skipping candidate (no breaker failure)",
 		"est_tokens_in", estTokensIn, "max_tokens_in", mx, "skipped_upstream", u.Name,
 		"tenant", tenant, "request_id", httpx.RequestIDFrom(r.Context()))
 	return true
+}
+
+// laterCandidateDispatched reports whether any candidate AFTER position k of
+// order will actually be dispatched in this request's chain (quick 261210-fnl).
+// The hop at k is the LAST hop exactly when it returns false: nowhere to
+// cascade, so its own failure is the answer (dispatchResult.last).
+//
+// "Will actually be dispatched" mirrors the pre-dispatch gates the loops apply
+// to a candidate, evaluated here WITHOUT their metrics/logs (those still fire
+// once, when the loop reaches the candidate):
+//
+//   - max_tokens_in ceiling (maxTokensInExceeded; the lazy input estimate is
+//     shared with the loop through estTokensIn/tenant, computed at most once);
+//   - caller-specific skip (RES-08 sensitive+external in dispatchPinned; an
+//     OPEN breaker snapshot in dispatchOverrideCascade);
+//   - no registered proxy (dormant upstream).
+//
+// Breaker OPEN is already absent from order in dispatchPinned/cascadeTier1
+// (breakerOrder). The tier-0 token-cap guard (can hit the network) is NOT
+// replayed: a later candidate it would skip still counts as "dispatched", which
+// is the SAFE direction — this hop then cascades, and if nothing else serves the
+// exhaustion path returns this hop's real status/body (writeLastUpstreamError).
+// The unsafe direction (flagging last while a later candidate would be tried)
+// cannot happen: every gate here is the loop's own gate.
+func (cfg DispatcherConfig) laterCandidateDispatched(r *http.Request, restoreBody func(), log *slog.Logger,
+	roster []upstreams.UpstreamConfig, order []int, k int,
+	estTokensIn *int, tenant *string, skip func(idx int) bool) bool {
+	for _, idx := range order[k+1:] {
+		u := roster[idx]
+		if u.CircuitConfig.MaxTokensIn > 0 {
+			if *estTokensIn == maxTokensInUncomputed {
+				*estTokensIn, *tenant = cfg.estimateInputForCeiling(r, restoreBody, log)
+			}
+			if maxTokensInExceeded(u, *estTokensIn) {
+				continue
+			}
+		}
+		if skip != nil && skip(idx) {
+			continue
+		}
+		if _, ok := cfg.Proxies[u.Name]; !ok {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// recordCommitted is the breaker bookkeeping after a cascade candidate
+// committed a response. Normally that is recordServed. Quick 261210-fnl: when
+// the chat status interceptor let a cascadable failure through because this was
+// the last hop (res.passedErr), it is an upstream FAILURE for the breaker —
+// exactly what the cascade path records for the same status — and not a "real
+// answer" (recordServed counts any status < 500 as a success and would close a
+// HALF_OPEN trial on a 429). SkipBreaker errors (routing 404) record nothing.
+func (cfg DispatcherConfig) recordCommitted(r *http.Request, name string, trial bool, res dispatchResult, log *slog.Logger) {
+	if res.passedErr != nil {
+		if countsAsBreakerFailure(res.passedErr) {
+			cfg.recordFallthroughFailure(r, name, res.passedErr, log)
+		}
+		return
+	}
+	cfg.recordServed(r, name, trial, res.status, log)
 }
 
 // cascadeTier1 dispatches to the first CLOSED tier-1 candidate (tier_priority
@@ -1070,7 +1177,9 @@ func (cfg DispatcherConfig) cascadeTier1(w http.ResponseWriter, r *http.Request,
 		if restoreBody != nil {
 			restoreBody() // resend identical bytes on every hop (D-08)
 		}
-		res := cfg.dispatchTo(w, r, t1.Name, streaming, log)
+		isLast := !cfg.laterCandidateDispatched(r, restoreBody, log, candidates, order, k,
+			&estTokensIn, &tenantLabel, nil)
+		res := cfg.dispatchTo(w, r, t1.Name, streaming, isLast, log)
 		if res.fallthrough_ && !res.wrote {
 			// This tier-1 candidate fell through pre-byte: record its breaker
 			// failure and try the next CLOSED candidate.
@@ -1089,7 +1198,7 @@ func (cfg DispatcherConfig) cascadeTier1(w http.ResponseWriter, r *http.Request,
 			continue
 		}
 		// Terminal: a response was committed (success or a non-dial 502).
-		cfg.recordServed(r, t1.Name, trial[k], res.status, log)
+		cfg.recordCommitted(r, t1.Name, trial[k], res, log)
 		return true
 	}
 	// Phase 23-04: return the last real upstream error when there is one.
@@ -1184,8 +1293,15 @@ func (cfg DispatcherConfig) dispatchOverride(w http.ResponseWriter, r *http.Requ
 // replayBody, when non-nil, is restored as a fresh r.Body before ServeHTTP so
 // the same bytes can be resent on the next cascade hop (the caller restores it
 // again before each subsequent attempt).
-func (cfg DispatcherConfig) dispatchTo(w http.ResponseWriter, r *http.Request, name string, streaming bool, log *slog.Logger) dispatchResult {
-	res := &dispatchResult{}
+//
+// last (quick 261210-fnl) is the per-request "last hop" decision: true when no
+// later candidate of this request's chain will actually be dispatched. It is
+// stamped on the dispatchResult before ServeHTTP so the chat status interceptor
+// can let the real upstream failure through instead of cascading. Tier-0 and
+// single-target paths pass false (they never reach the external status
+// interceptor as a last hop).
+func (cfg DispatcherConfig) dispatchTo(w http.ResponseWriter, r *http.Request, name string, streaming, last bool, log *slog.Logger) dispatchResult {
+	res := &dispatchResult{last: last}
 	proxy, ok := cfg.Proxies[name]
 	if !ok {
 		httpx.WriteOpenAIError(w, http.StatusServiceUnavailable,

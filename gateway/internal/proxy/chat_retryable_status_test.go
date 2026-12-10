@@ -356,3 +356,96 @@ func TestExternalChatInterceptors_NonFinalRouting404Cascades(t *testing.T) {
 		t.Fatalf("interceptors seguintes rodaram %d vez(es) após o erro retryable (deviam ser pulados)", rest.n)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Quick 261210-fnl — último salto decidido por requisição (dispatchResult.last).
+// ---------------------------------------------------------------------------
+
+// newChatStatusRespLast é newChatStatusResp com o dispatchResult do dispatcher
+// já estampado (last = true no último salto da requisição).
+func newChatStatusRespLast(t *testing.T, status int, body string, last bool) (*http.Response, *dispatchResult) {
+	t.Helper()
+	dr := &dispatchResult{last: last}
+	req, err := http.NewRequestWithContext(withDispatchResult(context.Background(), dr),
+		http.MethodPost, "http://upstream/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	h.Set("Retry-After", "7")
+	return &http.Response{
+		StatusCode: status,
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, dr
+}
+
+// last=true: a falha cascateável passa ao cliente (nil), com corpo e headers
+// intactos, e fica em passedErr para o breaker; o sentinel não é emitido.
+func TestChatRetryableStatus_LastHopPassesThroughAndRecords(t *testing.T) {
+	for _, s := range []int{402, 429, 500, 502, 503, 504, 524, 529} {
+		body := `{"error":{"message":"x"}}`
+		resp, dr := newChatStatusRespLast(t, s, body, true)
+		if err := ChatRetryableStatusInterceptor().Intercept(resp); err != nil {
+			t.Fatalf("status %d last: want nil (passa ao cliente), got %v", s, err)
+		}
+		var se *chatUpstreamStatusError
+		if !errors.As(dr.passedErr, &se) || se.Status() != s {
+			t.Fatalf("status %d last: passedErr = %v, want *chatUpstreamStatusError status %d", s, dr.passedErr, s)
+		}
+		if !countsAsBreakerFailure(dr.passedErr) {
+			t.Fatalf("status %d last: passedErr deve contar no breaker", s)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		if string(got) != body || resp.StatusCode != s || resp.Header.Get("Retry-After") != "7" {
+			t.Fatalf("status %d last: resposta alterada (%d %q RA=%q)", s, resp.StatusCode, got, resp.Header.Get("Retry-After"))
+		}
+	}
+}
+
+// last=false é o comportamento de sempre: sentinel, nada em passedErr.
+func TestChatRetryableStatus_NotLastStillCascades(t *testing.T) {
+	resp, dr := newChatStatusRespLast(t, 429, `{"error":{}}`, false)
+	if err := ChatRetryableStatusInterceptor().Intercept(resp); !errors.Is(err, errUpstreamRetryable) {
+		t.Fatalf("não-último 429: want errUpstreamRetryable, got %v", err)
+	}
+	if dr.passedErr != nil {
+		t.Fatalf("passedErr = %v, want nil quando cascateia", dr.passedErr)
+	}
+}
+
+// 404: no último salto o de roteamento passa registrando um erro que NÃO conta
+// no breaker; o 404 genérico passa sem registrar nada (resposta comum).
+func TestChatRetryableStatus_LastHop404(t *testing.T) {
+	resp, dr := newChatStatusRespLast(t, 404, routing404MaxPrice, true)
+	if err := ChatRetryableStatusInterceptor().Intercept(resp); err != nil {
+		t.Fatalf("último 404 roteamento: want nil, got %v", err)
+	}
+	if dr.passedErr == nil || countsAsBreakerFailure(dr.passedErr) {
+		t.Fatalf("passedErr = %v, want erro que não conta no breaker", dr.passedErr)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	if string(got) != routing404MaxPrice {
+		t.Fatalf("corpo restaurado = %q", got)
+	}
+
+	resp, dr = newChatStatusRespLast(t, 404, `{"error":{"message":"Not Found"}}`, true)
+	if err := ChatRetryableStatusInterceptor().Intercept(resp); err != nil {
+		t.Fatalf("último 404 genérico: want nil, got %v", err)
+	}
+	if dr.passedErr != nil {
+		t.Fatalf("404 genérico: passedErr = %v, want nil", dr.passedErr)
+	}
+}
+
+// Status que nunca cascateia continua ignorado no último salto.
+func TestChatRetryableStatus_LastHopNonRetryableUntouched(t *testing.T) {
+	for _, s := range []int{200, 400, 401, 413, 422} {
+		resp, dr := newChatStatusRespLast(t, s, `{}`, true)
+		if err := ChatRetryableStatusInterceptor().Intercept(resp); err != nil || dr.passedErr != nil {
+			t.Fatalf("status %d: err=%v passedErr=%v, want nil/nil", s, err, dr.passedErr)
+		}
+	}
+}
