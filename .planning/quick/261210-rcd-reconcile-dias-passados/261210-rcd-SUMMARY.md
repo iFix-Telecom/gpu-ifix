@@ -64,23 +64,37 @@ cache; `tokens_out` = cru, sem ponderação; `requests_count` +1 por evento; dia
   no repo (`grep -rn "billing reconcile"` no repositório inteiro: só planning, queries e o teste de integração), mas timers do worker-vm não foram inspecionados.
 - Diferença de arredondamento por grupo (ver CONTEXT, item 4) não foi medida em produção.
 
-## Como aplicar depois em produção (após o PR entrar e o gateway novo subir; o binário velho não tem `--date`)
+## Como aplicar depois em produção
 
-Prefixo: `ssh worker-vm 'docker exec $(docker ps -q -f name=ai-gateway-prod_gateway|head -1) /gatewayctl billing reconcile ...'`
+Pré-requisito: o gateway de produção precisa estar rodando a imagem com este PR (o binário atual não tem `--date`
+nem a leitura de contador por dia). O PR não tem migration (só queries SELECT novas), então a imagem nova é a única
+dependência. Imagem: `ghcr.io/ifixtelecom/ifix-ai-gateway`, tags `develop`/`develop-<sha7>` (push na `develop`),
+`main`/`main-<sha7>` (push na `main`) — fonte: `.github/workflows/build-gateway.yml`, passo "Compute tags".
 
-1. Auditoria só leitura de todo o período (exit 1 se houver drift; nada é gravado):
-   `... billing reconcile --from 2026-11-25 --to 2026-12-09`
-2. Dry-run do dia e dos vizinhos (07 e 09/12), olhando a tabela por campo:
-   `... billing reconcile --date 2026-12-08` (idem `--date 2026-12-07`, `--date 2026-12-09`)
-3. Conferir a cota mensal do tenant antes de gravar: o `--apply` soma a diferença (≈ 2,9M de `tokens_out`) ao acumulado de dezembro
-   (`GetUsageCountersMonth` soma o mês). Cota registrada em `~/.claude/refs/ai-gateway-keys.md` (autoloop: 240M/dia, 3.000M/mês desde 2026-12-04) — reconferir o valor atual.
+Comando base (container vivo, depois do deploy da imagem nova; padrão de `~/.claude/refs/ai-gateway-keys.md` linha 17):
+
+```
+ssh worker-vm 'docker exec $(docker ps -q -f name=ai-gateway-prod_gateway|head -1) /gatewayctl billing reconcile <flags>'
+```
+
+1. Auditoria só leitura do período (exit 1 se houver drift; nada é gravado):
+   `ssh worker-vm 'docker exec $(docker ps -q -f name=ai-gateway-prod_gateway|head -1) /gatewayctl billing reconcile --from 2026-11-25 --to 2026-12-09'`
+2. Dry-run do dia e dos vizinhos, olhando a tabela por campo (troque a data por `2026-12-07` e `2026-12-09` nos vizinhos):
+   `ssh worker-vm 'docker exec $(docker ps -q -f name=ai-gateway-prod_gateway|head -1) /gatewayctl billing reconcile --date 2026-12-08'`
+3. Conferir a cota mensal do tenant `autoloop` antes de gravar: o `--apply` soma a diferença (cerca de 2,9M de `tokens_out`)
+   ao acumulado de dezembro (`GetUsageCountersMonth` soma o mês). Cota registrada em `~/.claude/refs/ai-gateway-keys.md`
+   (240M/dia e 3.000M/mês desde 2026-12-04): 2,9M é cerca de 0,1% do mês, calculado com esse valor registrado, não medido hoje; reconferir.
 4. Aplicar (só se o dry-run mostrar o esperado):
-   `... billing reconcile --date 2026-12-08 --apply`
-5. Repetir o mesmo comando: deve imprimir `no drift detected` e não mudar nada.
+   `ssh worker-vm 'docker exec $(docker ps -q -f name=ai-gateway-prod_gateway|head -1) /gatewayctl billing reconcile --date 2026-12-08 --apply'`
+5. Repetir o comando do passo 4: deve imprimir `no drift detected` e não mudar nada.
+
+HIPÓTESE: se o deploy da imagem nova for adiado, dá para rodar o mesmo comando num container descartável da imagem nova
+(`docker run --rm --env-file <envs do container vivo> --entrypoint /gatewayctl ghcr.io/ifixtelecom/ifix-ai-gateway:<tag> billing reconcile ...`,
+receita de migration em `gateway-prod-build-deploy.md`). Não testei essa via para o reconcile.
 
 ## Desvios anotados (fora do escopo, não feitos)
 
-1. Causa-raiz do `tokens_out` do contador de `autoloop` em 08/12 ~2,9M abaixo do billing (reconcile corrige o efeito, não a causa).
+1. Causa-raiz do `tokens_out` do contador de `autoloop` em 08/12 ~2,9M abaixo do billing (reconcile corrige o efeito, não a causa). **Anotado no ClickUp: `17u65kmk5y9`** (subtarefa de `17u65kmk53z`). Os itens 2 a 4 ficam só aqui (SUMMARY e CONTEXT).
 2. Dia com contador e sem nenhum `billing_events` nunca é verificado (o laço percorre os dias com billing).
 3. Contador datado por `now()` do flush e billing por `ts`: sobra perto da meia-noite fica no dia vizinho; por isso o passo 2 olha 07 e 09/12.
 4. Arredondamento por grupo no reconcile vs por evento no hot path (até ~0,5 token por evento com cache).
