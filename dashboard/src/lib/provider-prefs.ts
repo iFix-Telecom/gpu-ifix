@@ -48,7 +48,14 @@ export type ProviderSortBy = (typeof PROVIDER_SORT_BY)[number];
 export const PROVIDER_PERCENTILES = ["p50", "p75", "p90", "p99"] as const;
 export type ProviderPercentile = (typeof PROVIDER_PERCENTILES)[number];
 
-export type ProviderThreshold = number | Partial<Record<ProviderPercentile, number>>;
+/** One value per percentile; every percentile set has to be met. */
+export type ProviderPercentiles = Partial<Record<ProviderPercentile, number>>;
+
+/** A bare number is OpenRouter's shorthand for `{ p50: number }`. */
+export type ProviderThreshold = number | ProviderPercentiles;
+
+export type ProviderSortPartition = "model" | "none";
+export type ProviderSort = ProviderSortBy | { by: ProviderSortBy; partition?: ProviderSortPartition };
 
 /** The `provider` object as stored on the gateway and sent to OpenRouter. */
 export interface ProviderPrefs {
@@ -61,7 +68,7 @@ export interface ProviderPrefs {
   zdr?: boolean;
   enforce_distillable_text?: boolean;
   quantizations?: ProviderQuantization[];
-  sort?: ProviderSortBy | { by: ProviderSortBy; partition?: "model" | "none" };
+  sort?: ProviderSort;
   max_price?: { prompt?: number; completion?: number; request?: number; image?: number };
   preferred_min_throughput?: ProviderThreshold;
   preferred_max_latency?: ProviderThreshold;
@@ -123,7 +130,7 @@ function threshold(name: string, v: unknown): ProviderThreshold {
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const entries = Object.entries(v as Record<string, unknown>);
     if (entries.length === 0) fail(`${name} não pode ser objeto vazio`);
-    const out: Partial<Record<ProviderPercentile, number>> = {};
+    const out: ProviderPercentiles = {};
     for (const [k, val] of entries) {
       if (!(PROVIDER_PERCENTILES as readonly string[]).includes(k)) {
         fail(`${name}: percentil desconhecido ${JSON.stringify(k)} (use p50/p75/p90/p99)`);
@@ -183,7 +190,7 @@ export function validateProviderPrefs(input: unknown): ProviderPrefs | null {
           if (!(PROVIDER_SORT_BY as readonly string[]).includes(o.by as string)) {
             fail("sort.by deve ser price|throughput|latency");
           }
-          const sort: { by: ProviderSortBy; partition?: "model" | "none" } = {
+          const sort: { by: ProviderSortBy; partition?: ProviderSortPartition } = {
             by: o.by as ProviderSortBy,
           };
           if (o.partition !== undefined) {
@@ -217,10 +224,105 @@ export function validateProviderPrefs(input: unknown): ProviderPrefs | null {
         break;
     }
   }
-  if (Object.keys(out).length === 0) fail("defina ao menos um campo (ou limpe para remover)");
+  // Same rule as the gateway: no preferences is stored as null, never as {}.
+  if (Object.keys(out).length === 0) {
+    fail("nenhum campo definido — sem preferências, o valor gravado é nulo");
+  }
   const size = JSON.stringify(out).length;
   if (size > PROVIDER_PREFS_MAX_BYTES) fail(`excede ${PROVIDER_PREFS_MAX_BYTES} bytes`);
   return out;
+}
+
+/** True when the draft sets nothing (keys left as `undefined` do not count). */
+export function isEmptyProviderPrefs(prefs: ProviderPrefs): boolean {
+  return Object.values(prefs).every((v) => v === undefined || v === null);
+}
+
+/**
+ * What a form draft is saved as: `null` when it sets nothing — the gateway
+ * stores "no preferences" as NULL and refuses `{}` — otherwise the validated
+ * object. Throws like `validateProviderPrefs` on an invalid draft.
+ */
+export function normalizeProviderPrefsDraft(draft: ProviderPrefs): ProviderPrefs | null {
+  return isEmptyProviderPrefs(draft) ? null : validateProviderPrefs(draft);
+}
+
+/**
+ * Reads provider prefs typed or pasted as JSON text, under the same rules as
+ * the form. Returns `null` for `null` and for an object that sets nothing.
+ * Throws an Error with a pt-BR message when the text is not JSON or breaks a
+ * rule.
+ */
+export function parseProviderPrefsJson(text: string): ProviderPrefs | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    // The engine's own message is in English and differs per browser; only
+    // the position, when it gives one, is worth passing on.
+    const at = /line (\d+) column (\d+)/.exec((e as Error)?.message ?? "");
+    throw new PrefsError(
+      at
+        ? `JSON inválido: erro de sintaxe na linha ${at[1]}, coluna ${at[2]}`
+        : "JSON inválido: o texto não é um JSON bem formado",
+    );
+  }
+  if (parsed === null) return null;
+  const isPlainObject = typeof parsed === "object" && !Array.isArray(parsed);
+  if (isPlainObject && Object.keys(parsed as object).length === 0) return null;
+  return validateProviderPrefs(parsed);
+}
+
+/** The percentiles of a threshold, as a new object (a bare number is p50). */
+export function thresholdPercentiles(t: ProviderThreshold | undefined): ProviderPercentiles {
+  if (t === undefined) return {};
+  return typeof t === "number" ? { p50: t } : { ...t };
+}
+
+/**
+ * The threshold with one percentile set (`value` a number) or removed
+ * (`value` undefined). Returns `undefined` when no percentile is left, which
+ * removes the field.
+ */
+export function withThresholdPercentile(
+  t: ProviderThreshold | undefined,
+  percentile: ProviderPercentile,
+  value: number | undefined,
+): ProviderPercentiles | undefined {
+  const current = thresholdPercentiles(t);
+  const next: ProviderPercentiles = {};
+  for (const k of PROVIDER_PERCENTILES) {
+    const v = k === percentile ? value : current[k];
+    if (v !== undefined) next[k] = v;
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+/**
+ * `sort` with another criterion. The partition is kept; removing the
+ * criterion (`by` undefined) removes the field, partition included.
+ */
+export function withSortBy(
+  sort: ProviderSort | undefined,
+  by: ProviderSortBy | undefined,
+): ProviderSort | undefined {
+  if (by === undefined) return undefined;
+  const partition = typeof sort === "object" ? sort.partition : undefined;
+  return partition === undefined ? by : { by, partition };
+}
+
+/**
+ * `sort` with another partition (`undefined` = OpenRouter's default, which
+ * brings the field back to its string form). There is no partition without a
+ * criterion: with `sort` unset the result stays `undefined`.
+ */
+export function withSortPartition(
+  sort: ProviderSort | undefined,
+  partition: ProviderSortPartition | undefined,
+): ProviderSort | undefined {
+  if (sort === undefined) return undefined;
+  const by = typeof sort === "string" ? sort : sort.by;
+  return partition === undefined ? by : { by, partition };
 }
 
 const usd = (n: number) =>

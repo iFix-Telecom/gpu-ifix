@@ -199,6 +199,94 @@ describe("ModelosControls — table content", () => {
   });
 });
 
+describe("ModelosControls — acessibilidade", () => {
+  it("the card titles are level-2 headings and each table has a name", () => {
+    renderPage();
+    expect(screen.getByRole("heading", { level: 2, name: "Aliases de modelo" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Upstreams" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("table", { name: "Aliases de modelo e upstreams, na ordem de tentativa" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Upstreams do gateway" })).toBeInTheDocument();
+  });
+
+  it("the scrolling area of each table is a named region reachable with Tab", () => {
+    renderPage();
+    const aliases = screen.getByRole("region", { name: /tabela de aliases/i });
+    expect(aliases.tabIndex).toBe(0);
+    expect(within(aliases).getByRole("table")).toHaveAccessibleName(/^Aliases de modelo/);
+    const upstreams = screen.getByRole("region", { name: /tabela de upstreams/i });
+    expect(upstreams.tabIndex).toBe(0);
+    expect(within(upstreams).getByRole("table")).toHaveAccessibleName("Upstreams do gateway");
+  });
+
+  it("the X of the row dialog is called Fechar, not Close", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Editar research → openrouter-chat" }));
+    expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" })).toBeInTheDocument();
+    expect(screen.queryByText(/Close/)).toBeNull();
+  });
+
+  it("a healthy probe is painted with the status color, not with the accent", () => {
+    render(
+      <ModelosControls
+        isOwner
+        initialAliases={ALIASES}
+        initialUpstreams={[upstream("local-llm", 0, 0, { last_probe_status: "ok", last_probe_ms: 12 })]}
+      />,
+    );
+    const badge = within(screen.getByTestId("upstream-row")).getByText(/^ok/);
+    expect(badge).toHaveAttribute("data-variant", "ok");
+  });
+});
+
+describe("ModelosControls — conteúdo", () => {
+  it("the URL env column is cut short and keeps the whole name in a tooltip", () => {
+    renderPage();
+    const first = screen.getAllByTestId("upstream-row")[0];
+    const name = within(first).getByTitle("UPSTREAM_LOCAL-LLM_URL");
+    expect(name).toHaveTextContent("UPSTREAM_LOCAL-LLM_URL");
+    expect(name).toHaveClass("truncate");
+    expect(name.closest("td")).toHaveClass("max-w-[16rem]");
+  });
+
+  it("edit and delete are 32 px targets with a gap between them", () => {
+    renderPage();
+    const edit = screen.getByRole("button", { name: "Editar plain → openrouter-chat" });
+    const remove = screen.getByRole("button", { name: "Excluir plain → openrouter-chat" });
+    expect(edit).toHaveAttribute("data-size", "icon");
+    expect(remove).toHaveAttribute("data-size", "icon");
+    expect(edit.parentElement).toBe(remove.parentElement);
+    expect(edit.parentElement).toHaveClass("gap-2");
+  });
+
+  it("explains what a config probe means, on the badge and in the card", () => {
+    render(
+      <ModelosControls
+        isOwner
+        initialAliases={ALIASES}
+        initialUpstreams={[
+          upstream("openrouter-chat", 1, 10, {
+            last_probe_status: "config",
+            last_probe_ms: 80,
+            last_probe_error: "HTTP 400",
+          }),
+          upstream("local-llm", 0, 0, { last_probe_status: "failed", last_probe_error: "connection refused" }),
+        ]}
+      />,
+    );
+    const [config, failed] = screen.getAllByTestId("upstream-row");
+    const badge = within(config).getByTitle(/A sonda recebeu 4xx/);
+    expect(badge).toHaveAttribute("data-variant", "outline");
+    expect(badge).toHaveAttribute("title", expect.stringContaining("Detalhe: HTTP 400"));
+    // Also in the text, for whoever cannot hover.
+    expect(badge).toHaveTextContent(/config · 80ms.*Não conta como falha/);
+    // A status that needs no explanation keeps only the error in the tooltip.
+    expect(within(failed).getByTitle("connection refused")).toHaveTextContent("failed");
+    expect(screen.getByText(/não é falha de saúde/)).toBeInTheDocument();
+  });
+});
+
 describe("ModelosControls — row dialog", () => {
   it("adds a fallback model and saves the list with the row", async () => {
     renderPage();
@@ -291,5 +379,105 @@ describe("ModelosControls — row dialog", () => {
       target: "deepseek/x",
       fallbackModels: [],
     });
+  });
+});
+
+describe("ModelosControls — diálogo", () => {
+  function openEdit(name: string): HTMLElement {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name }));
+    return screen.getByRole("dialog");
+  }
+
+  function targetOf(dialog: HTMLElement): HTMLElement {
+    return within(dialog).getByPlaceholderText(/ex\.: deepseek/);
+  }
+
+  it("Limpar tudo turns the routing off and the row is saved without preferences", async () => {
+    const dialog = openEdit("Editar research → openrouter-chat");
+    const routing = within(dialog).getByRole("switch", { name: /Roteamento de provedor/ });
+    expect(routing).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Limpar tudo" }));
+    expect(routing).toHaveAttribute("aria-checked", "false");
+    // Off = the row uses the global pin: the editor is gone, not left empty.
+    expect(within(dialog).queryByRole("button", { name: "Limpar tudo" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(mocks.upsert).toHaveBeenCalledTimes(1));
+    expect(mocks.upsert.mock.calls[0][0]).toMatchObject({
+      alias: "research",
+      upstreamName: "openrouter-chat",
+      providerPrefs: null,
+    });
+  });
+
+  it("routing switched on with no field set is saved as no preferences, not refused", async () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("switch", { name: /Roteamento de provedor/ }));
+    expect(within(dialog).getByText("sem preferências")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(mocks.upsert).toHaveBeenCalledTimes(1));
+    expect(mocks.upsert.mock.calls[0][0].providerPrefs).toBeNull();
+    await waitFor(() => expect(mocks.toastSuccess).toHaveBeenCalledTimes(1));
+  });
+
+  it("Esc with unsaved changes asks first, and Continuar editando goes back to the form", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const confirm = screen.getByRole("alertdialog");
+    expect(confirm).toHaveTextContent("Descartar alterações?");
+    expect(confirm).toHaveTextContent("As mudanças desta linha não foram salvas.");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Continuar editando" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(targetOf(screen.getByRole("dialog"))).toHaveValue("outro/modelo");
+  });
+
+  it("Descartar closes the dialog and saves nothing", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Descartar" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
+  it("Esc without changes closes right away", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a change that was undone is not a change", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.change(targetOf(dialog), { target: { value: "deepseek/deepseek-v4.1-flash" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Cancelar and the X ask too when there are unsaved changes", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.change(targetOf(dialog), { target: { value: "outro/modelo" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Continuar editando" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fechar" }));
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Descartar alterações?");
+  });
+
+  it("Cancelar without changes closes right away", () => {
+    const dialog = openEdit("Editar plain → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a changed routing preference counts as an unsaved change", () => {
+    const dialog = openEdit("Editar research → openrouter-chat");
+    fireEvent.click(within(dialog).getByRole("switch", { name: /zdr/ }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Descartar alterações?");
   });
 });
