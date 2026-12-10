@@ -7,7 +7,7 @@ SELECT id, slug, name, data_class, status, mode,
        daily_quota_embeds, monthly_quota_embeds,
        rps_limit, rpm_limit,
        local_inflight_max_llm, local_inflight_max_stt, local_inflight_max_embed,
-       priority_tier, provider_prefs, llm_effort,
+       priority_tier, provider_prefs, llm_effort, daily_cost_alert_brl,
        created_at, updated_at
 FROM ai_gateway.tenants
 WHERE id = $1;
@@ -21,7 +21,7 @@ SELECT id, slug, name, data_class, status, mode,
        daily_quota_embeds, monthly_quota_embeds,
        rps_limit, rpm_limit,
        local_inflight_max_llm, local_inflight_max_stt, local_inflight_max_embed,
-       priority_tier, provider_prefs, llm_effort
+       priority_tier, provider_prefs, llm_effort, daily_cost_alert_brl
 FROM ai_gateway.tenants
 WHERE status = 'active'
 ORDER BY slug;
@@ -42,6 +42,16 @@ WHERE slug = $1;
 -- o tenants.Loader de cada réplica recarrega.
 UPDATE ai_gateway.tenants
 SET llm_effort = sqlc.narg('llm_effort'),
+    updated_at = now()
+WHERE slug = sqlc.arg('slug');
+
+-- name: UpdateTenantDailyCostAlert :execrows
+-- quick 261210-acd: limite diário em R$ do custo externo em caixa que dispara o
+-- alerta do gateway (NULL limpa = sem alerta). A CHECK da coluna (0046) rejeita
+-- valor <= 0. Dispara o trigger tenants_update_notify (0046 inclui
+-- daily_cost_alert_brl no WHEN), então o tenants.Loader de cada réplica recarrega.
+UPDATE ai_gateway.tenants
+SET daily_cost_alert_brl = sqlc.narg('daily_cost_alert_brl'),
     updated_at = now()
 WHERE slug = sqlc.arg('slug');
 

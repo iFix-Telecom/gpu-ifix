@@ -265,6 +265,8 @@ type AiGatewayTenant struct {
 	ProviderPrefs []byte `json:"provider_prefs"`
 	// Phase 23: override de effort/thinking do LLM por tenant. Precedencia: valor explicito do cliente > tenants.llm_effort > padrao high. NULL = sem override.
 	LlmEffort pgtype.Text `json:"llm_effort"`
+	// quick 261210-acd: limite diario em R$ do custo externo em caixa do tenant (billing_events.cost_external_brl, sem o Haiku pago com creditos) que dispara o alerta do gateway. NULL = sem alerta. Configurado por `gatewayctl tenant set-cost-alert`.
+	DailyCostAlertBrl pgtype.Numeric `json:"daily_cost_alert_brl"`
 }
 
 // Runtime source-of-truth for multi-upstream dispatcher (Phase 3 D-D2). Hot-reloaded via LISTEN upstreams_changed.
