@@ -49,6 +49,7 @@ import (
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/billing"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/breaker"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/config"
+	"github.com/ifixtelecom/gpu-ifix/gateway/internal/costalert"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/db"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/db/gen"
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/dcgm"
@@ -408,6 +409,15 @@ func main() {
 			log.Warn("tenants listener exited", "err", err)
 		}
 	}()
+
+	// quick 261210-acd — alerta de custo diário por tenant. Laço de 60 s em cada
+	// réplica, sem líder: a idempotência vem do SET NX do alertador (já iniciado
+	// acima). Lê o limite de tenants.daily_cost_alert_brl pelo snapshot do
+	// tenantsLoader (hot-reload por NOTIFY). Sem tenant com limite não consulta o
+	// banco; sem env nem flag novos.
+	go costalert.Run(ctx,
+		costalert.NewChecker(tenantsLoader, gen.New(pool), costalert.NewRedisNotifier(rdb), location, time.Now, log),
+		costalert.DefaultInterval)
 
 	// Phase 4 — boot-time LGPD invariant check (D-C1 path 3). A DB CHECK
 	// already prevents mode='peak' AND data_class='sensitive' rows from

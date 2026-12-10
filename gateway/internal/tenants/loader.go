@@ -111,6 +111,8 @@ func (l *Loader) Refresh(ctx context.Context) error {
 			ProviderPrefs:         r.ProviderPrefs,
 			// Phase 23 (HAIKU-05): NULL vira "" (sem override).
 			LLMEffort: r.LlmEffort.String,
+			// quick 261210-acd: NULL (ou valor ilegível) vira 0 = sem alerta.
+			DailyCostAlertBRL: numericToFloat(r.DailyCostAlertBrl),
 		}
 		s.byID[r.ID] = cfg
 		s.bySlug[r.Slug] = cfg
@@ -177,6 +179,21 @@ func (l *Loader) CheckSensitivePeakInvariant(ctx context.Context) error {
 		return fmt.Errorf("%w: %d row(s) found", ErrSensitivePeakInvariant, n)
 	}
 	return nil
+}
+
+// numericToFloat converte um pgtype.Numeric em float64. NULL, NaN, infinito ou
+// falha de conversão devolvem 0, que no snapshot significa "sem limite" — um
+// valor ilegível nunca pode virar um limite inventado. O erro de conversão não
+// é propagado porque nada de requisição depende deste valor.
+func numericToFloat(n pgtype.Numeric) float64 {
+	if !n.Valid || n.NaN || n.InfinityModifier != pgtype.Finite {
+		return 0
+	}
+	f, err := n.Float64Value()
+	if err != nil || !f.Valid {
+		return 0
+	}
+	return f.Float64
 }
 
 // pgTimeToClock converts a pgtype.Time (microseconds since midnight) to a
