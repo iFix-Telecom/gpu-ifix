@@ -411,3 +411,113 @@ func TestCascadeTier1_SkipsCandidateWithoutProxy(t *testing.T) {
 		t.Fatalf("x hits = %d, want 0", f.hit("x"))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Quick 261210-cl9 — 404 de filtro de roteamento (failed_routing_step /
+// "No endpoints found…") cascateia sem penalizar o breaker. Corpos em
+// routing404MaxPrice / routing404Only (chat_retryable_status_test.go).
+// ---------------------------------------------------------------------------
+
+// A 404 max price → B 200 serves; A's breaker CLOSED (opens at 1 failure).
+func TestDispatchPinned_Routing404CascadesWithoutBreaker(t *testing.T) {
+	f := newStatusCascadeFixture(t, stubPinner{"m": {"a", "b"}},
+		upSpec{name: "a", tier: 1, prio: 0, status: 404, body: routing404MaxPrice},
+		upSpec{name: "b", tier: 1, prio: 10, status: 200, body: `{"upstream":"b"}`},
+	)
+	rw := httptest.NewRecorder()
+	f.mux.ServeHTTP(rw, makeRequest(t, `{"model":"m"}`, auth.DataClassNormal))
+	if rw.Code != 200 || !strings.Contains(rw.Body.String(), `"b"`) {
+		t.Fatalf("got %d %s, want 200 from b", rw.Code, rw.Body.String())
+	}
+	if f.hit("a") != 1 || f.hit("b") != 1 {
+		t.Fatalf("hits a=%d b=%d, want 1/1", f.hit("a"), f.hit("b"))
+	}
+	if st := f.bs.EffectiveState("a"); st != gobreaker.StateClosed {
+		t.Fatalf("breaker a = %v, want CLOSED (404 de roteamento não conta)", st)
+	}
+}
+
+// Production shape: A 404 roteamento (interceptor) → B final (sem
+// interceptor) 404 roteamento → client gets B's real 404 byte-identical.
+func TestDispatchPinned_Routing404FinalReturnsReal404(t *testing.T) {
+	f := newStatusCascadeFixture(t, stubPinner{"m": {"a", "b"}},
+		upSpec{name: "a", tier: 1, prio: 0, status: 404, body: routing404MaxPrice},
+		upSpec{name: "b", tier: 1, prio: 10, status: 404, body: routing404Only, noStatus: true},
+	)
+	rw := httptest.NewRecorder()
+	f.mux.ServeHTTP(rw, makeRequest(t, `{"model":"m"}`, auth.DataClassNormal))
+	if rw.Code != 404 || rw.Body.String() != routing404Only {
+		t.Fatalf("got %d %s, want 404 with b's body", rw.Code, rw.Body.String())
+	}
+	if ct := rw.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if f.hit("a") != 1 || f.hit("b") != 1 {
+		t.Fatalf("hits a=%d b=%d, want 1/1", f.hit("a"), f.hit("b"))
+	}
+	if st := f.bs.EffectiveState("a"); st != gobreaker.StateClosed {
+		t.Fatalf("breaker a = %v, want CLOSED", st)
+	}
+}
+
+// Both with interceptor, both 404 roteamento → exhaustion writes the LAST
+// real 404 (writeLastUpstreamError); no breaker opened.
+func TestDispatchPinned_Routing404AllExhaustedLastError(t *testing.T) {
+	f := newStatusCascadeFixture(t, stubPinner{"m": {"a", "b"}},
+		upSpec{name: "a", tier: 1, prio: 0, status: 404, body: routing404MaxPrice},
+		upSpec{name: "b", tier: 1, prio: 10, status: 404, body: routing404Only},
+	)
+	rw := httptest.NewRecorder()
+	f.mux.ServeHTTP(rw, makeRequest(t, `{"model":"m"}`, auth.DataClassNormal))
+	if rw.Code != 404 || rw.Body.String() != routing404Only {
+		t.Fatalf("got %d %s, want 404 with b's body", rw.Code, rw.Body.String())
+	}
+	if ct := rw.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	for _, n := range []string{"a", "b"} {
+		if st := f.bs.EffectiveState(n); st != gobreaker.StateClosed {
+			t.Fatalf("breaker %s = %v, want CLOSED", n, st)
+		}
+	}
+}
+
+// Generic 404 is NOT a routing filter: reaches the client, B never called.
+func TestDispatchPinned_Generic404NoCascade(t *testing.T) {
+	body := `{"error":{"message":"Not Found","code":404}}`
+	f := newStatusCascadeFixture(t, stubPinner{"m": {"a", "b"}},
+		upSpec{name: "a", tier: 1, prio: 0, status: 404, body: body},
+		upSpec{name: "b", tier: 1, prio: 10, status: 200, body: `{"upstream":"b"}`},
+	)
+	rw := httptest.NewRecorder()
+	f.mux.ServeHTTP(rw, makeRequest(t, `{"model":"m"}`, auth.DataClassNormal))
+	if rw.Code != 404 || rw.Body.String() != body {
+		t.Fatalf("got %d %s, want generic 404 verbatim", rw.Code, rw.Body.String())
+	}
+	if f.hit("b") != 0 {
+		t.Fatalf("b hits = %d, want 0", f.hit("b"))
+	}
+}
+
+// Override path (dispatchOverrideCascade): ① OPEN, ② 404 max price → ③ serves;
+// ② breaker CLOSED, local never touched.
+func TestOverride_UnpinnedRouting404CascadesTier1(t *testing.T) {
+	specs := threeExternal(200, 404, 200)
+	specs[2].body = routing404MaxPrice
+	f := newStatusCascadeFixture(t, pinsAll, specs...)
+	tripBreaker(t, f.bs, "anthropic-haiku")
+	rw := httptest.NewRecorder()
+	f.mux.ServeHTTP(rw, overrideReq(t, `{"model":"other"}`, "openrouter-chat", false))
+	if rw.Code != 200 || !strings.Contains(rw.Body.String(), `"deepseek"`) {
+		t.Fatalf("got %d %s, want 200 from openrouter-deepseek", rw.Code, rw.Body.String())
+	}
+	if f.hit("openrouter-chat") != 1 {
+		t.Fatalf("openrouter-chat hits = %d, want 1", f.hit("openrouter-chat"))
+	}
+	if st := f.bs.EffectiveState("openrouter-chat"); st != gobreaker.StateClosed {
+		t.Fatalf("breaker openrouter-chat = %v, want CLOSED", st)
+	}
+	if f.hit("local-llm") != 0 {
+		t.Fatalf("local hits = %d, want 0", f.hit("local-llm"))
+	}
+}
