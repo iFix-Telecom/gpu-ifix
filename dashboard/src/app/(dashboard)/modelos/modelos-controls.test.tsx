@@ -240,6 +240,53 @@ describe("ModelosControls — acessibilidade", () => {
   });
 });
 
+describe("ModelosControls — conteúdo", () => {
+  it("the URL env column is cut short and keeps the whole name in a tooltip", () => {
+    renderPage();
+    const first = screen.getAllByTestId("upstream-row")[0];
+    const name = within(first).getByTitle("UPSTREAM_LOCAL-LLM_URL");
+    expect(name).toHaveTextContent("UPSTREAM_LOCAL-LLM_URL");
+    expect(name).toHaveClass("truncate");
+    expect(name.closest("td")).toHaveClass("max-w-[16rem]");
+  });
+
+  it("edit and delete are 32 px targets with a gap between them", () => {
+    renderPage();
+    const edit = screen.getByRole("button", { name: "Editar plain → openrouter-chat" });
+    const remove = screen.getByRole("button", { name: "Excluir plain → openrouter-chat" });
+    expect(edit).toHaveAttribute("data-size", "icon");
+    expect(remove).toHaveAttribute("data-size", "icon");
+    expect(edit.parentElement).toBe(remove.parentElement);
+    expect(edit.parentElement).toHaveClass("gap-2");
+  });
+
+  it("explains what a config probe means, on the badge and in the card", () => {
+    render(
+      <ModelosControls
+        isOwner
+        initialAliases={ALIASES}
+        initialUpstreams={[
+          upstream("openrouter-chat", 1, 10, {
+            last_probe_status: "config",
+            last_probe_ms: 80,
+            last_probe_error: "HTTP 400",
+          }),
+          upstream("local-llm", 0, 0, { last_probe_status: "failed", last_probe_error: "connection refused" }),
+        ]}
+      />,
+    );
+    const [config, failed] = screen.getAllByTestId("upstream-row");
+    const badge = within(config).getByTitle(/A sonda recebeu 4xx/);
+    expect(badge).toHaveAttribute("data-variant", "outline");
+    expect(badge).toHaveAttribute("title", expect.stringContaining("Detalhe: HTTP 400"));
+    // Also in the text, for whoever cannot hover.
+    expect(badge).toHaveTextContent(/config · 80ms.*Não conta como falha/);
+    // A status that needs no explanation keeps only the error in the tooltip.
+    expect(within(failed).getByTitle("connection refused")).toHaveTextContent("failed");
+    expect(screen.getByText(/não é falha de saúde/)).toBeInTheDocument();
+  });
+});
+
 describe("ModelosControls — row dialog", () => {
   it("adds a fallback model and saves the list with the row", async () => {
     renderPage();

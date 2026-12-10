@@ -153,6 +153,21 @@ function probeVariant(status: string | null): "ok" | "secondary" | "destructive"
   }
 }
 
+// What a probe status means, for the ones that are not self-explanatory.
+// `config`: gateway/internal/upstreams/probe.go — the probe got a 4xx, which
+// the breaker counts as a success.
+const PROBE_HELP: Partial<Record<string, string>> = {
+  config:
+    "A sonda recebeu 4xx (pedido de teste recusado pelo upstream). Não conta como falha: o breaker segue fechado e o upstream continua na cascata.",
+};
+
+/** Tooltip of the probe badge: what the status means, then the probe's own error. */
+function probeTitle(status: string | null, error: string | null): string | undefined {
+  const help = status === null ? undefined : PROBE_HELP[status];
+  if (!help) return error ?? undefined;
+  return error ? `${help} Detalhe: ${error}` : help;
+}
+
 function errorMessage(err: unknown): string {
   return (err as Error)?.message || GENERIC_ERROR;
 }
@@ -534,7 +549,8 @@ export function ModelosControls({
           </h2>
           <CardDescription>
             Ligar/desligar recarrega o dispatcher na hora (NOTIFY). O gateway recusa
-            desligar o único upstream habilitado de um role.
+            desligar o único upstream habilitado de um role. Probe <code>config</code> = a
+            sonda recebeu 4xx; não é falha de saúde.
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
@@ -552,7 +568,7 @@ export function ModelosControls({
                 <TableHead className="pl-4">Nome</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Tier</TableHead>
-                <TableHead>URL env</TableHead>
+                <TableHead className="w-[16rem]">URL env</TableHead>
                 <TableHead>Probe</TableHead>
                 <TableHead>Último probe</TableHead>
                 <TableHead className="pr-4">Habilitado</TableHead>
@@ -578,21 +594,32 @@ export function ModelosControls({
                       <span className="text-muted-foreground"> · prio {u.tier_priority}</span>
                     ) : null}
                   </TableCell>
-                  <TableCell className="font-mono text-[12px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1.5">
-                      {u.url_env}
+                  {/* The env var name is the longest text of the row: it is cut
+                      at the column's limit and kept whole in the tooltip. */}
+                  <TableCell className="max-w-[16rem] font-mono text-[12px] text-muted-foreground">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 truncate" title={u.url_env}>
+                        {u.url_env}
+                      </span>
                       {u.has_auth && (
                         <>
-                          <KeyRound aria-hidden className="size-3.5" />
+                          <KeyRound aria-hidden className="size-3.5 shrink-0" />
                           <span className="sr-only">(com chave de API)</span>
                         </>
                       )}
                     </span>
                   </TableCell>
                   <TableCell>
-                    <Badge variant={probeVariant(u.last_probe_status)} title={u.last_probe_error ?? undefined}>
+                    <Badge
+                      variant={probeVariant(u.last_probe_status)}
+                      title={probeTitle(u.last_probe_status, u.last_probe_error)}
+                    >
                       {u.last_probe_status ?? "—"}
                       {u.last_probe_ms !== null ? ` · ${u.last_probe_ms}ms` : ""}
+                      {/* A tooltip needs a mouse; this reaches a screen reader too. */}
+                      {u.last_probe_status !== null && PROBE_HELP[u.last_probe_status] && (
+                        <span className="sr-only"> — {PROBE_HELP[u.last_probe_status]}</span>
+                      )}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-[12px] text-muted-foreground">{fmtDate(u.last_probe_at)}</TableCell>
@@ -865,25 +892,28 @@ const AliasTableRow = memo(function AliasTableRow({
 
       {isOwner && (
         <TableCell className={`lg:sticky lg:right-0 bg-card pr-4 text-right ${ROW_HOVER_TINT}`}>
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            aria-label={`Editar ${row.alias} → ${row.upstream_name}`}
-            onClick={() => onEdit(row)}
-          >
-            <Pencil className="size-4" />
-          </Button>
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            aria-label={`Excluir ${row.alias} → ${row.upstream_name}`}
-            className="text-muted-foreground hover:text-destructive"
-            onClick={() => onDelete(row)}
-          >
-            <Trash2 className="size-4" />
-          </Button>
+          {/* 32 px targets with a gap: edit and delete must not be hit by mistake. */}
+          <span className="inline-flex items-center gap-2">
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={`Editar ${row.alias} → ${row.upstream_name}`}
+              onClick={() => onEdit(row)}
+            >
+              <Pencil className="size-4" />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={`Excluir ${row.alias} → ${row.upstream_name}`}
+              className="text-muted-foreground hover:text-destructive"
+              onClick={() => onDelete(row)}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          </span>
         </TableCell>
       )}
     </TableRow>

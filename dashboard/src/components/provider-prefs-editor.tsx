@@ -37,6 +37,9 @@ import {
 
 export type ProviderPrefsDraft = ProviderPrefs;
 
+/** Where every field of the form is documented (defaults included). */
+const PROVIDER_ROUTING_DOCS = "https://openrouter.ai/docs/guides/routing/provider-selection";
+
 function listToText(v?: string[]): string {
   return v ? v.join(", ") : "";
 }
@@ -142,6 +145,7 @@ export function ProviderPrefsEditor({
           <Field label="allow_fallbacks">
             <TriSelect
               disabled={disabled}
+              defaultLabel="padrão: permitido (true)"
               value={triOf(value.allow_fallbacks)}
               onChange={(t) => set("allow_fallbacks", ofTri(t))}
             />
@@ -149,6 +153,7 @@ export function ProviderPrefsEditor({
           <Field label="require_parameters">
             <TriSelect
               disabled={disabled}
+              defaultLabel="padrão: não exige (false)"
               value={triOf(value.require_parameters)}
               onChange={(t) => set("require_parameters", ofTri(t))}
             />
@@ -165,7 +170,7 @@ export function ProviderPrefsEditor({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="unset">(padrão OpenRouter)</SelectItem>
+                <SelectItem value="unset">padrão: permitida (allow)</SelectItem>
                 <SelectItem value="allow">allow</SelectItem>
                 <SelectItem value="deny">deny</SelectItem>
               </SelectContent>
@@ -183,7 +188,7 @@ export function ProviderPrefsEditor({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="unset">(padrão)</SelectItem>
+                <SelectItem value="unset">padrão: balanceamento do OpenRouter</SelectItem>
                 {PROVIDER_SORT_BY.map((s) => (
                   <SelectItem key={s} value={s}>
                     {s}
@@ -315,6 +320,14 @@ export function ProviderPrefsEditor({
             <Badge variant="destructive">inválido</Badge>
           )}
         </div>
+        <a
+          href={PROVIDER_ROUTING_DOCS}
+          target="_blank"
+          rel="noreferrer"
+          className="self-start text-[12px] text-muted-foreground underline underline-offset-3 hover:text-foreground"
+        >
+          Documentação do roteamento por provedor (OpenRouter)
+        </a>
         <pre className="min-h-[220px] overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-[12px] leading-relaxed">
           {`"provider": ${validation.json}`}
         </pre>
@@ -366,10 +379,13 @@ function TriSelect({
   value,
   onChange,
   disabled,
+  defaultLabel,
 }: {
   value: Tri;
   onChange: (t: Tri) => void;
   disabled?: boolean;
+  /** What leaving the field unset means, e.g. "padrão: permitido (true)". */
+  defaultLabel: string;
 }) {
   return (
     <Select disabled={disabled} value={value} onValueChange={(v) => onChange(v as Tri)}>
@@ -377,7 +393,7 @@ function TriSelect({
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value="unset">(padrão)</SelectItem>
+        <SelectItem value="unset">{defaultLabel}</SelectItem>
         <SelectItem value="true">true</SelectItem>
         <SelectItem value="false">false</SelectItem>
       </SelectContent>
