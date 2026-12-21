@@ -73,6 +73,25 @@ func geminiTranscribePromptFor(language string) string {
 	return geminiTranscribePrompt
 }
 
+// geminiPromptHintMaxRunes caps the optional `prompt` vocabulary hint (same
+// limit as the OpenAI transcription API). Excess runes are silently ignored.
+const geminiPromptHintMaxRunes = 1000
+
+// geminiTranscribePromptWithHint appends the optional OpenAI `prompt`
+// vocabulary hint to the base transcription instruction. An empty hint returns
+// base unchanged (byte-for-byte); otherwise the hint is truncated to
+// geminiPromptHintMaxRunes runes (never mid-rune).
+func geminiTranscribePromptWithHint(base, hint string) string {
+	if hint == "" {
+		return base
+	}
+	runes := []rune(hint)
+	if len(runes) > geminiPromptHintMaxRunes {
+		runes = runes[:geminiPromptHintMaxRunes]
+	}
+	return base + " O áudio pode conter estes termos: " + string(runes)
+}
+
 // geminiDefaultModel is the fallback when neither env nor schema yields a
 // target via resolver.Resolve (D-B7 default).
 const geminiDefaultModel = "gemini-2.5-flash-lite"
@@ -193,10 +212,11 @@ func BuildGeminiSTTDirector(
 		// has no language param, so without this Gemini defaults to English on
 		// short/ambiguous audio (Phase 22-03 UAT regression).
 		language := extractMultipartField(body, ct, "language")
+		prompt := extractMultipartField(body, ct, "prompt")
 
 		req := geminiRequest{
 			Contents: []geminiContent{{Parts: []geminiPart{
-				{Text: geminiTranscribePromptFor(language)},
+				{Text: geminiTranscribePromptWithHint(geminiTranscribePromptFor(language), prompt)},
 				{InlineData: &geminiInlineData{
 					MimeType: mimeType,
 					Data:     base64.StdEncoding.EncodeToString(audioBytes),

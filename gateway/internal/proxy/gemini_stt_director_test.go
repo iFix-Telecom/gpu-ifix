@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ifixtelecom/gpu-ifix/gateway/internal/models"
 )
@@ -421,6 +422,135 @@ func TestBuildGeminiSTTDirector_LanguageFoldedIntoPrompt(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "Do NOT translate") {
 		t.Errorf("prompt should forbid translation; got %q", prompt)
+	}
+}
+
+// buildMultipartWithPromptFields builds an OpenAI-style multipart body with
+// explicit `language` and `prompt` fields (nil omits the field, non-nil writes
+// it verbatim even when empty).
+func buildMultipartWithPromptFields(t *testing.T, language, prompt *string, audio []byte, audioMIME string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	if err := w.WriteField("model", "whisper"); err != nil {
+		t.Fatalf("WriteField model: %v", err)
+	}
+	if language != nil {
+		if err := w.WriteField("language", *language); err != nil {
+			t.Fatalf("WriteField language: %v", err)
+		}
+	}
+	if prompt != nil {
+		if err := w.WriteField("prompt", *prompt); err != nil {
+			t.Fatalf("WriteField prompt: %v", err)
+		}
+	}
+	hdr := make(map[string][]string)
+	hdr["Content-Disposition"] = []string{`form-data; name="file"; filename="audio.wav"`}
+	if audioMIME != "" {
+		hdr["Content-Type"] = []string{audioMIME}
+	}
+	fw, err := w.CreatePart(hdr)
+	if err != nil {
+		t.Fatalf("CreatePart file: %v", err)
+	}
+	if _, err := fw.Write(audio); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	return buf.Bytes(), w.FormDataContentType()
+}
+
+// forwardedPromptText drives a multipart request through the fixture and
+// returns parts[0].Text sent to the fake Gemini upstream.
+func forwardedPromptText(t *testing.T, f *geminiTestFixture, body []byte, ct string) string {
+	t.Helper()
+	_ = doRequest(t, f, body, ct)
+	f.mu.Lock()
+	captured := append([]byte(nil), f.capturedBody...)
+	f.mu.Unlock()
+	var payload geminiRequest
+	if err := json.Unmarshal(captured, &payload); err != nil {
+		t.Fatalf("unmarshal forwarded body: %v; raw=%s", err, string(captured))
+	}
+	if len(payload.Contents) == 0 || len(payload.Contents[0].Parts) == 0 {
+		t.Fatalf("contents shape wrong: %+v", payload)
+	}
+	return payload.Contents[0].Parts[0].Text
+}
+
+// TestBuildGeminiSTTDirector_NoPromptIsByteIdentical proves that omitting the
+// `prompt` field, or sending it empty/whitespace-only, leaves the Gemini prompt
+// byte-for-byte identical to the pre-hint behavior.
+func TestBuildGeminiSTTDirector_NoPromptIsByteIdentical(t *testing.T) {
+	empty := ""
+	spaces := "   \t  "
+	cases := []struct {
+		name   string
+		prompt *string
+	}{
+		{"absent", nil},
+		{"empty", &empty},
+		{"whitespace", &spaces},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGeminiFixture(t, "k", nil)
+			body, ct := buildMultipartWithPromptFields(t, nil, tc.prompt, []byte("AUDIO"), "audio/wav")
+			got := forwardedPromptText(t, f, body, ct)
+			if got != geminiTranscribePrompt {
+				t.Fatalf("prompt=%q; want byte-identical %q", got, geminiTranscribePrompt)
+			}
+		})
+	}
+}
+
+// TestBuildGeminiSTTDirector_PromptFoldedIntoPrompt proves the `prompt`
+// vocabulary hint is appended after the fixed instruction.
+func TestBuildGeminiSTTDirector_PromptFoldedIntoPrompt(t *testing.T) {
+	f := newGeminiFixture(t, "k", nil)
+	hint := "gaze, gaze deviation, paresia"
+	body, ct := buildMultipartWithPromptFields(t, nil, &hint, []byte("AUDIO"), "audio/wav")
+	got := forwardedPromptText(t, f, body, ct)
+	want := geminiTranscribePrompt + " O áudio pode conter estes termos: " + hint
+	if got != want {
+		t.Fatalf("prompt=%q; want %q", got, want)
+	}
+}
+
+// TestBuildGeminiSTTDirector_PromptTruncatedTo1000Runes proves the hint cap is
+// 1000 runes (not bytes) and never splits a UTF-8 rune.
+func TestBuildGeminiSTTDirector_PromptTruncatedTo1000Runes(t *testing.T) {
+	f := newGeminiFixture(t, "k", nil)
+	hint := strings.Repeat("é", 1200)
+	body, ct := buildMultipartWithPromptFields(t, nil, &hint, []byte("AUDIO"), "audio/wav")
+	got := forwardedPromptText(t, f, body, ct)
+	if !utf8.ValidString(got) {
+		t.Fatalf("forwarded prompt is not valid UTF-8")
+	}
+	prefix := geminiTranscribePrompt + " O áudio pode conter estes termos: "
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("prompt missing prefix; got %q", got)
+	}
+	gotHint := strings.TrimPrefix(got, prefix)
+	if gotHint != strings.Repeat("é", 1000) {
+		t.Fatalf("hint rune count=%d; want 1000", len([]rune(gotHint)))
+	}
+}
+
+// TestBuildGeminiSTTDirector_PromptAndLanguageCombined proves the hint is
+// appended to the language-pinned base prompt.
+func TestBuildGeminiSTTDirector_PromptAndLanguageCombined(t *testing.T) {
+	f := newGeminiFixture(t, "k", nil)
+	language := "pt"
+	hint := "gaze, reflexo pupilar"
+	body, ct := buildMultipartWithPromptFields(t, &language, &hint, []byte("AUDIO"), "audio/wav")
+	got := forwardedPromptText(t, f, body, ct)
+	want := geminiTranscribePromptFor("pt") + " O áudio pode conter estes termos: " + hint
+	if got != want {
+		t.Fatalf("prompt=%q; want %q", got, want)
 	}
 }
 
